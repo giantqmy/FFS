@@ -1,0 +1,354 @@
+"""Fine-tune RGB/NIR FFS with grayscale DoLP-PIM and unchanged pseudo supervision.
+
+Reuse the intensity baseline's split with --baseline-run for a paired comparison.
+RGB/NIR and their DoLP images are rectified together; pseudo labels stay fixed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+from pathlib import Path
+
+import torch
+import yaml
+from torch.utils.data import DataLoader, Subset
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT = SCRIPT_DIR.parent
+sys.path.insert(0, str(ROOT))
+
+from core.pim_ffs import FastFoundationStereoPIM
+from finetune_rgb_nir_depth import seed_everything, sequence_loss, to_yamlable
+from finetune_rgb_nir_dolp_pim_pseudo_disp import RGBNIRDoLPPseudoDataset, save_manifest
+from finetune_rgb_nir_pseudo_disp import (
+    disparity_metrics,
+    load_calibration,
+    read_pseudo_metadata,
+    sparse_depth_metrics,
+    verify_pseudo_geometry,
+)
+
+
+DEFAULT_DATA_ROOT = Path("/media/ddc/新加卷/hys/qmy/depth/bevneed")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rgb-dir", type=Path, default=DEFAULT_DATA_ROOT / "RGBS0")
+    parser.add_argument("--nir-dir", type=Path, default=DEFAULT_DATA_ROOT / "NIRS0")
+    parser.add_argument("--rgb-dolp-dir", type=Path, required=True)
+    parser.add_argument("--nir-dolp-dir", type=Path, required=True)
+    parser.add_argument("--pseudo-root", type=Path, required=True)
+    parser.add_argument(
+        "--sparse-gt-dir", type=Path,
+        default=DEFAULT_DATA_ROOT / "raw_left_sparse_depth_u16",
+    )
+    parser.add_argument(
+        "--model", type=Path,
+        default=ROOT / "weights/23-36-37/model_best_bp2_serialize.pth",
+    )
+    parser.add_argument(
+        "--calibration-file", type=Path,
+        default=ROOT / "demo_data/rgb_nir_stereo_calibration.json",
+    )
+    parser.add_argument("--alpha", type=float)
+    parser.add_argument("--resume", type=Path, help="Resume this PIM run from latest.pt")
+    parser.add_argument(
+        "--baseline-run", type=Path,
+        help="Intensity run directory containing train.txt and val.txt; reuse their keys",
+    )
+    parser.add_argument(
+        "--output", type=Path, default=ROOT / "finetune_pseudo_disp_pim_dolp_epoch5",
+    )
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--feature-lr", type=float)
+    parser.add_argument("--weight-decay", type=float, default=1e-5)
+    parser.add_argument("--valid-iters", type=int, default=22)
+    parser.add_argument("--max-disp", type=int, default=192)
+    parser.add_argument("--gamma", type=float, default=0.9)
+    parser.add_argument("--eval-min-depth", type=float, default=0.1)
+    parser.add_argument("--eval-max-depth", type=float, default=200.0)
+    parser.add_argument("--val-fraction", type=float, default=0.1)
+    parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--check-data-only", action="store_true")
+    args = parser.parse_args(argv)
+    if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0:
+        parser.error("epochs and batch-size must be >= 1; lr must be positive")
+    if args.workers < 0 or args.valid_iters < 1:
+        parser.error("workers must be >= 0; valid-iters must be >= 1")
+    if args.feature_lr is not None and args.feature_lr <= 0:
+        parser.error("--feature-lr must be positive")
+    if args.weight_decay < 0 or args.max_disp < 4 or args.max_disp % 4:
+        parser.error("weight-decay must be >= 0; max-disp must be a positive multiple of 4")
+    if not 0 < args.gamma <= 1 or not 0 < args.val_fraction < 1:
+        parser.error("Require 0 < gamma <= 1 and 0 < val-fraction < 1")
+    if not 0 < args.eval_min_depth < args.eval_max_depth:
+        parser.error("Require 0 < eval-min-depth < eval-max-depth")
+    if args.limit is not None and args.limit < 2:
+        parser.error("--limit must be >= 2")
+    if args.baseline_run is not None:
+        if args.limit is not None:
+            parser.error("--baseline-run cannot be combined with --limit")
+        if args.output.resolve() == args.baseline_run.resolve():
+            parser.error("--output must differ from --baseline-run")
+    return args
+
+
+def read_split_keys(path: Path) -> list[str]:
+    keys = []
+    seen = set()
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key = line.split("\t", 1)[0].strip()
+        if key in seen:
+            raise ValueError(f"Duplicate key in {path}: {key}")
+        seen.add(key)
+        keys.append(key)
+    if not keys:
+        raise ValueError(f"Empty split: {path}")
+    return keys
+
+
+def split_indices(dataset, args: argparse.Namespace) -> tuple[list[int], list[int]]:
+    if args.baseline_run is not None:
+        train_keys = read_split_keys(args.baseline_run / "train.txt")
+        val_keys = read_split_keys(args.baseline_run / "val.txt")
+        overlap = set(train_keys) & set(val_keys)
+        if overlap:
+            raise ValueError(f"Baseline train/val keys overlap: {sorted(overlap)[:5]}")
+        key_to_index = {sample[-1]: index for index, sample in enumerate(dataset.samples)}
+        missing = (set(train_keys) | set(val_keys)) - set(key_to_index)
+        if missing:
+            raise ValueError(f"Baseline split keys missing from current data: {sorted(missing)[:5]}")
+        return (
+            [key_to_index[key] for key in train_keys],
+            [key_to_index[key] for key in val_keys],
+        )
+    indices = list(range(len(dataset)))
+    random.Random(args.seed).shuffle(indices)
+    if args.limit is not None:
+        indices = indices[:args.limit]
+    if len(indices) < 2:
+        raise ValueError("At least two matched samples are required")
+    val_count = min(len(indices) - 1, max(1, int(len(indices) * args.val_fraction)))
+    return indices[val_count:], indices[:val_count]
+
+
+def build_optimizer(model, args: argparse.Namespace):
+    if args.feature_lr is None:
+        return torch.optim.AdamW(
+            model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
+        )
+    adapter = model.base_model.feature
+    encoders = (adapter.primary_feature, adapter.dolp_feature_left, adapter.dolp_feature_right)
+    feature_params = [parameter for encoder in encoders for parameter in encoder.parameters()]
+    feature_ids = {id(parameter) for parameter in feature_params}
+    other_params = [parameter for parameter in model.parameters() if id(parameter) not in feature_ids]
+    return torch.optim.AdamW(
+        [{"params": feature_params, "lr": args.feature_lr},
+         {"params": other_params, "lr": args.lr}],
+        weight_decay=args.weight_decay,
+    )
+
+
+def run_phase(model, loader, optimizer, scaler, device, args, calibration, epoch, phase):
+    training = phase == "train"
+    model.train(training)
+    totals = {
+        "count": 0, "abs_sum": 0.0, "sq_sum": 0.0,
+        "delta1": 0, "delta2": 0, "delta3": 0,
+        "invalid_disp": 0, "clipped_disp": 0,
+    }
+    loss_sum = 0.0
+    context = torch.enable_grad() if training else torch.no_grad()
+    with context:
+        for step, batch in enumerate(loader, start=1):
+            inputs = [
+                batch[name].to(device, non_blocking=True)
+                for name in ("left", "right", "left_dolp", "right_dolp")
+            ]
+            gt_disp = batch["disp"].to(device, non_blocking=True)
+            valid = batch["valid"].to(device, non_blocking=True).bool()
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+            init_disp, predictions = model(
+                *inputs, iters=args.valid_iters, test_mode=False,
+                optimize_build_volume="pytorch1",
+            )
+            loss, details = sequence_loss(init_disp, predictions, gt_disp, valid, args.gamma)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"Non-finite loss: {details}; keys={batch['key']}")
+            if training:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+                metrics = disparity_metrics(predictions[-1], gt_disp, valid)
+            else:
+                metrics = sparse_depth_metrics(
+                    predictions[-1], batch["sparse_gt_depth"].to(device, non_blocking=True),
+                    calibration["fx"] * calibration["baseline"],
+                    args.eval_min_depth, args.eval_max_depth,
+                )
+            for name in totals:
+                totals[name] += metrics.get(name, 0)
+            loss_sum += float(loss.detach())
+            if step == 1 or step == len(loader) or step % 20 == 0:
+                print(
+                    f"epoch {epoch}/{args.epochs} {phase} {step}/{len(loader)} "
+                    f"loss={details['loss']:.6f} init_disp={details['loss_init_disp']:.6f} "
+                    f"iter_disp={details['loss_disp']:.6f}", flush=True,
+                )
+    result = {f"{phase}_loss": loss_sum / max(len(loader), 1)}
+    count = totals["count"]
+    if training:
+        result["train_disp_mae_px"] = totals["abs_sum"] / count if count else None
+        result["train_valid_pixels"] = count
+    else:
+        if not count:
+            raise RuntimeError("Validation produced no valid sparse-LiDAR depth pixels")
+        result["val_depth_mae_m"] = totals["abs_sum"] / count
+        result["val_depth_rmse_m"] = (totals["sq_sum"] / count) ** 0.5
+        result["val_sparse_gt_pixels"] = count
+        for name in ("delta1", "delta2", "delta3"):
+            result[f"val_{name}"] = totals[name] / count
+        for name in ("invalid_disp", "clipped_disp"):
+            result[f"val_{name}_pixels"] = totals[name]
+            result[f"val_{name}_rate"] = totals[name] / count
+    return result
+
+
+def main() -> None:
+    args = parse_args()
+    seed_everything(args.seed)
+    metadata = read_pseudo_metadata(args.pseudo_root)
+    metadata_alpha = float(metadata["alpha"])
+    alpha = metadata_alpha if args.alpha is None else args.alpha
+    if abs(alpha - metadata_alpha) > 1e-12:
+        raise ValueError("--alpha must match pseudo metadata; labels remain on their original grid")
+    calibration = load_calibration(args.calibration_file, alpha)
+    verify_pseudo_geometry(metadata, calibration)
+    dataset = RGBNIRDoLPPseudoDataset(
+        args.rgb_dir, args.nir_dir, args.pseudo_root, args.sparse_gt_dir,
+        calibration, args.max_disp,
+        rgb_dolp_dir=args.rgb_dolp_dir, nir_dolp_dir=args.nir_dolp_dir,
+    )
+    train_indices, val_indices = split_indices(dataset, args)
+    dataset.set_sparse_eval_indices(val_indices)
+    train_sample = dataset[train_indices[0]]
+    val_sample = dataset[val_indices[0]]
+    valid_count = int(train_sample["valid"].sum())
+    sparse_count = int((
+        (val_sample["sparse_gt_depth"] >= args.eval_min_depth)
+        & (val_sample["sparse_gt_depth"] <= args.eval_max_depth)
+    ).sum())
+    if valid_count == 0 or sparse_count == 0:
+        raise RuntimeError(f"Data check failed: train pseudo={valid_count}, val sparse={sparse_count}")
+    args.output.mkdir(parents=True, exist_ok=True)
+    save_manifest(args.output / "train.txt", dataset, train_indices)
+    save_manifest(args.output / "val.txt", dataset, val_indices)
+    print(
+        f"seed={args.seed}, train={len(train_indices)}, val={len(val_indices)}, "
+        f"RGB={tuple(train_sample['left'].shape)}, NIR={tuple(train_sample['right'].shape)}, "
+        f"RGB_DoLP={tuple(train_sample['left_dolp'].shape)}, "
+        f"NIR_DoLP={tuple(train_sample['right_dolp'].shape)}, "
+        f"pseudo_valid={valid_count}, sparse_eval_valid={sparse_count}, alpha={alpha}, "
+        f"split_source={args.baseline_run or 'seeded random split'}", flush=True,
+    )
+    if args.check_data_only:
+        return
+    if not torch.cuda.is_available():
+        raise RuntimeError("DoLP-PIM fine-tuning requires a CUDA GPU")
+    if not 0 <= args.gpu < torch.cuda.device_count():
+        raise ValueError(f"Invalid GPU {args.gpu}; CUDA device count={torch.cuda.device_count()}")
+    torch.cuda.set_device(args.gpu)
+    device = torch.device(f"cuda:{args.gpu}")
+    base_model = torch.load(args.model, map_location="cpu", weights_only=False)
+    model = FastFoundationStereoPIM(base_model)
+    model.args.valid_iters = args.valid_iters
+    model.args.max_disp = args.max_disp
+    model.requires_grad_(True)
+    model.to(device)
+    optimizer = build_optimizer(model, args)
+    scaler = torch.amp.GradScaler("cuda", enabled=bool(model.args.mixed_precision))
+    train_loader = DataLoader(
+        Subset(dataset, train_indices), batch_size=args.batch_size, shuffle=True,
+        num_workers=args.workers, pin_memory=True,
+    )
+    val_loader = DataLoader(
+        Subset(dataset, val_indices), batch_size=args.batch_size, shuffle=False,
+        num_workers=args.workers, pin_memory=True,
+    )
+    start_epoch = 0
+    best_val = float("inf")
+    history = []
+    if args.resume:
+        checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
+        model.load_state_dict(checkpoint["model"], strict=True)
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        scaler.load_state_dict(checkpoint["scaler"])
+        start_epoch = int(checkpoint["epoch"])
+        best_val = float(checkpoint["best_val_depth_mae_m"])
+        history = list(checkpoint.get("history", []))
+        if start_epoch >= args.epochs:
+            raise ValueError("--epochs must exceed the resumed checkpoint epoch")
+    run_config = to_yamlable({
+        **vars(args),
+        "architecture": "FFS_shared_S0_encoder_plus_independent_DoLP_encoders_wavelet_PIM_x4",
+        "fusion": "left RGB+RGB-DoLP; right NIR+NIR-DoLP; native 1/4 feature scale",
+        "dolp_input": "grayscale PNG decoded to uint8 and repeated to 3 channels for FFS stem",
+        "fine_tuning": "full model, including both DoLP encoders and PIM fusion modules",
+        "trainable_parameters": sum(parameter.numel() for parameter in model.parameters()),
+        "rectification_alpha": alpha,
+        "fx_rectified": calibration["fx"],
+        "baseline_m": calibration["baseline"],
+        "loss": "unchanged: initial SmoothL1 plus gamma-weighted iterative L1",
+        "label": "fixed rectified pseudo disparity and original LR-consistency mask",
+        "best_model_selection": "minimum validation sparse-LiDAR depth MAE",
+    })
+    (args.output / "run_config.json").write_text(
+        json.dumps(run_config, indent=2, ensure_ascii=False), encoding="utf-8",
+    )
+    with (args.output / "cfg.yaml").open("w", encoding="utf-8") as stream:
+        yaml.safe_dump(to_yamlable(dict(model.args)), stream, sort_keys=False)
+    print(f"Full fine-tuning parameters: {run_config['trainable_parameters']:,}", flush=True)
+    for epoch in range(start_epoch, args.epochs):
+        result = {"epoch": epoch + 1}
+        for phase, loader in (("train", train_loader), ("val", val_loader)):
+            result.update(run_phase(
+                model, loader, optimizer, scaler, device, args, calibration, epoch + 1, phase,
+            ))
+        history.append(result)
+        selection_metric = result["val_depth_mae_m"]
+        improved = selection_metric < best_val
+        best_val = min(best_val, selection_metric)
+        checkpoint = {
+            "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+            "scaler": scaler.state_dict(), "epoch": epoch + 1,
+            "val_loss": result["val_loss"], "val_depth_mae_m": selection_metric,
+            "best_val": best_val, "best_val_depth_mae_m": best_val,
+            "history": history, "run_config": run_config,
+        }
+        if improved:
+            torch.save(checkpoint, args.output / "best_model.pt")
+            torch.save(model, args.output / "model_best_serialize.pth")
+        torch.save(checkpoint, args.output / "latest.pt")
+        (args.output / "history.json").write_text(
+            json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8",
+        )
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()
