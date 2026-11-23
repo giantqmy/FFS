@@ -14,7 +14,7 @@ from core.pim_fusion import DOLPPIMFeatureFusion
 class MultiScalePIMFeatureAdapter(nn.Module):
     """Fuse left/right intensity and DoLP features at all four FFS scales."""
 
-    def __init__(self, primary_feature: nn.Module):
+    def __init__(self, primary_feature: nn.Module, *, identity_init: bool = False):
         super().__init__()
         self.primary_feature = primary_feature
         self.dolp_feature_left = copy.deepcopy(primary_feature)
@@ -26,6 +26,8 @@ class MultiScalePIMFeatureAdapter(nn.Module):
         self.fusion_right = nn.ModuleList(
             DOLPPIMFeatureFusion(int(channels)) for channels in self.d_out
         )
+        if identity_init:
+            self.residual_scale = nn.Parameter(torch.zeros(len(self.d_out)))
         self._dolp_left: torch.Tensor | None = None
         self._dolp_right: torch.Tensor | None = None
 
@@ -76,10 +78,15 @@ class MultiScalePIMFeatureAdapter(nn.Module):
                     f"left={tuple(image_left.shape)}/{tuple(left_feature.shape)}, "
                     f"right={tuple(image_right.shape)}/{tuple(right_feature.shape)}"
                 )
-            fused.append(torch.cat((
+            fused_pair = torch.cat((
                 self.fusion_left[scale](image_left, left_feature),
                 self.fusion_right[scale](image_right, right_feature),
-            ), dim=0))
+            ), dim=0)
+            if hasattr(self, "residual_scale"):
+                fused_pair = image_feature + self.residual_scale[scale] * (
+                    fused_pair - image_feature
+                )
+            fused.append(fused_pair)
         return fused
 
 
@@ -109,3 +116,14 @@ class FastFoundationStereoPIMMultiScale(nn.Module):
             return self.base_model(image_left, image_right, **kwargs)
         finally:
             adapter.clear_auxiliary()
+
+
+class FastFoundationStereoPIMMultiScaleIdentity(FastFoundationStereoPIMMultiScale):
+    """Multi-scale PIM whose initial output exactly matches the intensity features."""
+
+    def __init__(self, base_model: nn.Module):
+        nn.Module.__init__(self)
+        self.base_model = base_model
+        self.base_model.feature = MultiScalePIMFeatureAdapter(
+            self.base_model.feature, identity_init=True
+        )
