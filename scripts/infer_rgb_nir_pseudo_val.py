@@ -23,6 +23,7 @@ from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
 from core.pim_ffs_multiscale import (  # noqa: E402
     FastFoundationStereoPIMMultiScale,
     FastFoundationStereoPIMMultiScaleIdentity,
+    FastFoundationStereoPIMMultiScaleIdentityUnitRange,
 )
 from Utils import AMP_DTYPE  # noqa: E402
 from run_demo_rectified import load_calibration, rectify_pair, scaled_rectified_intrinsics  # noqa: E402
@@ -122,7 +123,9 @@ def load_model_and_settings(args: argparse.Namespace, device: torch.device):
     )
     is_identity_multiscale_pim = "base_model.feature.residual_scale" in state_dict
     model = torch.load(args.base_model, map_location="cpu", weights_only=False)
-    if is_identity_multiscale_pim:
+    if "base_model.feature.dolp_unit_range" in state_dict:
+        model = FastFoundationStereoPIMMultiScaleIdentityUnitRange(model)
+    elif is_identity_multiscale_pim:
         model = FastFoundationStereoPIMMultiScaleIdentity(model)
     elif is_multiscale_pim:
         model = FastFoundationStereoPIMMultiScale(model)

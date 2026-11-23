@@ -34,6 +34,7 @@ from finetune_rgb_nir_pseudo_disp import (
 
 
 DEFAULT_DATA_ROOT = Path("/media/ddc/新加卷/hys/qmy/depth/bevneed")
+DEFAULT_OUTPUT = ROOT / "finetune_pseudo_disp_pim_dolp_epoch5"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -62,7 +63,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Intensity run directory containing train.txt and val.txt; reuse their keys",
     )
     parser.add_argument(
-        "--output", type=Path, default=ROOT / "finetune_pseudo_disp_pim_dolp_epoch5",
+        "--output", type=Path, default=DEFAULT_OUTPUT,
     )
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=1)
@@ -238,6 +239,7 @@ def main(
     fusion_description: str = (
         "left RGB+RGB-DoLP; right NIR+NIR-DoLP; native 1/4 feature scale"
     ),
+    dolp_normalization: str = "(DoLP / 255 - ImageNet mean) / ImageNet std",
 ) -> None:
     args = parse_args()
     seed_everything(args.seed)
@@ -317,6 +319,7 @@ def main(
         "architecture": architecture_name,
         "fusion": fusion_description,
         "dolp_input": "grayscale PNG decoded to uint8 and repeated to 3 channels for FFS stem",
+        "dolp_normalization": dolp_normalization,
         "fine_tuning": "full model, including both DoLP encoders and PIM fusion modules",
         "trainable_parameters": sum(parameter.numel() for parameter in model.parameters()),
         "rectification_alpha": alpha,

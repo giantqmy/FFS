@@ -46,6 +46,9 @@ class MultiScalePIMFeatureAdapter(nn.Module):
         self._dolp_left = None
         self._dolp_right = None
 
+    def normalize_dolp(self, image: torch.Tensor) -> torch.Tensor:
+        return normalize_image(image)
+
     def forward(self, primary_pair: torch.Tensor) -> list[torch.Tensor]:
         if self._dolp_left is None or self._dolp_right is None:
             raise RuntimeError("PIM auxiliary DoLP inputs were not set before FFS forward")
@@ -56,8 +59,8 @@ class MultiScalePIMFeatureAdapter(nn.Module):
             )
 
         primary = self.primary_feature(primary_pair)
-        left_dolp = self.dolp_feature_left(normalize_image(self._dolp_left))
-        right_dolp = self.dolp_feature_right(normalize_image(self._dolp_right))
+        left_dolp = self.dolp_feature_left(self.normalize_dolp(self._dolp_left))
+        right_dolp = self.dolp_feature_right(self.normalize_dolp(self._dolp_right))
         expected_scales = len(self.d_out)
         if not (
             len(primary) == len(left_dolp) == len(right_dolp) == expected_scales
@@ -127,3 +130,25 @@ class FastFoundationStereoPIMMultiScaleIdentity(FastFoundationStereoPIMMultiScal
         self.base_model.feature = MultiScalePIMFeatureAdapter(
             self.base_model.feature, identity_init=True
         )
+
+
+class UnitRangePIMFeatureAdapter(MultiScalePIMFeatureAdapter):
+    """Normalize replicated grayscale DoLP only by dividing by 255."""
+
+    def __init__(self, primary_feature: nn.Module):
+        super().__init__(primary_feature, identity_init=True)
+        self.register_buffer("dolp_unit_range", torch.tensor(True))
+
+    def normalize_dolp(self, image: torch.Tensor) -> torch.Tensor:
+        return image / 255.0
+
+
+class FastFoundationStereoPIMMultiScaleIdentityUnitRange(
+    FastFoundationStereoPIMMultiScaleIdentity
+):
+    """Keep four-scale identity PIM unchanged except for DoLP input normalization."""
+
+    def __init__(self, base_model: nn.Module):
+        nn.Module.__init__(self)
+        self.base_model = base_model
+        self.base_model.feature = UnitRangePIMFeatureAdapter(self.base_model.feature)
