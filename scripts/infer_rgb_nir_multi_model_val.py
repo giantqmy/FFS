@@ -24,7 +24,6 @@ from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
 from core.pim_ffs_multiscale import (  # noqa: E402
     FastFoundationStereoPIMMultiScale,
     FastFoundationStereoPIMMultiScaleIdentity,
-    FastFoundationStereoPIMMultiScaleIntensityResidual,
 )
 from infer_rgb_nir_pseudo_val import (  # noqa: E402
     add_title,
@@ -112,15 +111,10 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
         key.startswith("base_model.feature.fusion_left.0.") for key in state_dict
     )
     is_identity_multiscale_pim = "base_model.feature.residual_scale" in state_dict
-    is_intensity_residual_pim = any(
-        key.startswith("base_model.feature.fusion_left.0.dolp_projection.")
-        for key in state_dict
-    )
     info = {
         "is_pim": is_pim,
         "is_multiscale_pim": is_multiscale_pim,
         "is_identity_multiscale_pim": is_identity_multiscale_pim,
-        "is_intensity_residual_pim": is_intensity_residual_pim,
         "valid_iters": int(
             args.valid_iters if args.valid_iters is not None else config.get("valid_iters", 22)
         ),
@@ -138,9 +132,7 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
 def load_model(info: dict, checkpoint_path: Path, base_model_path: Path, device: torch.device):
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     model = torch.load(base_model_path, map_location="cpu", weights_only=False)
-    if info["is_intensity_residual_pim"]:
-        model = FastFoundationStereoPIMMultiScaleIntensityResidual(model)
-    elif info["is_identity_multiscale_pim"]:
+    if info["is_identity_multiscale_pim"]:
         model = FastFoundationStereoPIMMultiScaleIdentity(model)
     elif info["is_multiscale_pim"]:
         model = FastFoundationStereoPIMMultiScale(model)
