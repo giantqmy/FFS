@@ -229,7 +229,16 @@ def run_phase(model, loader, optimizer, scaler, device, args, calibration, epoch
     return result
 
 
-def main() -> None:
+def main(
+    *,
+    model_class=FastFoundationStereoPIM,
+    architecture_name: str = (
+        "FFS_shared_S0_encoder_plus_independent_DoLP_encoders_wavelet_PIM_x4"
+    ),
+    fusion_description: str = (
+        "left RGB+RGB-DoLP; right NIR+NIR-DoLP; native 1/4 feature scale"
+    ),
+) -> None:
     args = parse_args()
     seed_everything(args.seed)
     metadata = read_pseudo_metadata(args.pseudo_root)
@@ -275,7 +284,7 @@ def main() -> None:
     torch.cuda.set_device(args.gpu)
     device = torch.device(f"cuda:{args.gpu}")
     base_model = torch.load(args.model, map_location="cpu", weights_only=False)
-    model = FastFoundationStereoPIM(base_model)
+    model = model_class(base_model)
     model.args.valid_iters = args.valid_iters
     model.args.max_disp = args.max_disp
     model.requires_grad_(True)
@@ -305,8 +314,8 @@ def main() -> None:
             raise ValueError("--epochs must exceed the resumed checkpoint epoch")
     run_config = to_yamlable({
         **vars(args),
-        "architecture": "FFS_shared_S0_encoder_plus_independent_DoLP_encoders_wavelet_PIM_x4",
-        "fusion": "left RGB+RGB-DoLP; right NIR+NIR-DoLP; native 1/4 feature scale",
+        "architecture": architecture_name,
+        "fusion": fusion_description,
         "dolp_input": "grayscale PNG decoded to uint8 and repeated to 3 channels for FFS stem",
         "fine_tuning": "full model, including both DoLP encoders and PIM fusion modules",
         "trainable_parameters": sum(parameter.numel() for parameter in model.parameters()),

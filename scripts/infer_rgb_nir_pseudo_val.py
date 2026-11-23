@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.utils.utils import InputPadder  # noqa: E402
 from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
+from core.pim_ffs_multiscale import FastFoundationStereoPIMMultiScale  # noqa: E402
 from Utils import AMP_DTYPE  # noqa: E402
 from run_demo_rectified import load_calibration, rectify_pair, scaled_rectified_intrinsics  # noqa: E402
 
@@ -113,8 +114,13 @@ def load_model_and_settings(args: argparse.Namespace, device: torch.device):
 
     state_dict = checkpoint["model"]
     is_pim = any(name.startswith("base_model.feature.fusion_") for name in state_dict)
+    is_multiscale_pim = any(
+        name.startswith("base_model.feature.fusion_left.0.") for name in state_dict
+    )
     model = torch.load(args.base_model, map_location="cpu", weights_only=False)
-    if is_pim:
+    if is_multiscale_pim:
+        model = FastFoundationStereoPIMMultiScale(model)
+    elif is_pim:
         model = FastFoundationStereoPIM(model)
     model.load_state_dict(checkpoint["model"], strict=True)
     model.args.valid_iters = valid_iters
