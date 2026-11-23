@@ -20,6 +20,8 @@ sys.path.insert(0, str(ROOT))
 
 from core.utils.utils import InputPadder  # noqa: E402
 from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
+from core.polar_pim_ffs import FastFoundationStereoPolarPIM  # noqa: E402
+from core.polar_inputs import read_polar_png, rectify_polar_inputs  # noqa: E402
 from core.pim_ffs_multiscale import (  # noqa: E402
     FastFoundationStereoPIMMultiScale,
     FastFoundationStereoPIMMultiScaleIdentity,
@@ -66,14 +68,15 @@ def read_manifest(path: Path) -> list[dict[str, Path | str]]:
             if not line or line.startswith("#"):
                 continue
             fields = line.split("\t")
-            if len(fields) not in (5, 6, 8):
+            if len(fields) not in (5, 6, 8, 10):
                 raise ValueError(
-                    f"Expected 5, 6, or 8 tab-separated fields in "
+                    f"Expected 5, 6, 8, or 10 tab-separated fields in "
                     f"{path}:{line_number}, "
                     f"got {len(fields)}"
                 )
-            if len(fields) == 8:
-                key, rgb, nir, rgb_dolp, nir_dolp, disparity, mask, _ = fields
+            if len(fields) in (8, 10):
+                key, rgb, nir, rgb_dolp, nir_dolp = fields[:5]
+                disparity, mask, _ = fields[-3:]
                 sample = {
                     "key": key,
                     "rgb": Path(rgb),
@@ -83,6 +86,9 @@ def read_manifest(path: Path) -> list[dict[str, Path | str]]:
                     "disparity": Path(disparity),
                     "mask": Path(mask),
                 }
+                if len(fields) == 10:
+                    sample["rgb_aolp"] = Path(fields[5])
+                    sample["nir_aolp"] = Path(fields[6])
             else:
                 key, rgb, nir, disparity, mask = fields[:5]
                 sample = {
@@ -99,6 +105,8 @@ def read_manifest(path: Path) -> list[dict[str, Path | str]]:
         required = ["rgb", "nir", "disparity", "mask"]
         if "rgb_dolp" in sample:
             required.extend(("rgb_dolp", "nir_dolp"))
+        if "rgb_aolp" in sample:
+            required.extend(("rgb_aolp", "nir_aolp"))
         for name in required:
             path_value = sample[name]
             if not path_value.is_file():
@@ -123,7 +131,9 @@ def load_model_and_settings(args: argparse.Namespace, device: torch.device):
     )
     is_identity_multiscale_pim = "base_model.feature.residual_scale" in state_dict
     model = torch.load(args.base_model, map_location="cpu", weights_only=False)
-    if "base_model.feature.dolp_unit_range" in state_dict:
+    if "base_model.feature.polar_two_channel" in state_dict:
+        model = FastFoundationStereoPolarPIM(model)
+    elif "base_model.feature.dolp_unit_range" in state_dict:
         model = FastFoundationStereoPIMMultiScaleIdentityUnitRange(model)
     elif is_identity_multiscale_pim:
         model = FastFoundationStereoPIMMultiScaleIdentity(model)
@@ -156,6 +166,7 @@ def rectify_dolp(image, calibration, side):
 def infer_pair(
     model, left_raw, right_raw, calibration, device, valid_iters,
     left_dolp_raw=None, right_dolp_raw=None,
+    left_aolp_raw=None, right_aolp_raw=None,
 ):
     left, right, rectification_valid = rectify_pair(left_raw, right_raw, calibration)
     height, width = left.shape[:2]
@@ -166,8 +177,15 @@ def infer_pair(
     if is_pim:
         if left_dolp_raw is None or right_dolp_raw is None:
             raise ValueError("PIM inference requires both left and right DoLP images")
-        left_dolp = rectify_dolp(left_dolp_raw, calibration, "left")
-        right_dolp = rectify_dolp(right_dolp_raw, calibration, "right")
+        adapter = model.base_model.feature
+        if hasattr(adapter, "polar_two_channel"):
+            if left_aolp_raw is None or right_aolp_raw is None:
+                raise ValueError("DoLP+AoLP model requires both raw AoLP images")
+            left_dolp = rectify_polar_inputs(left_dolp_raw, left_aolp_raw, calibration, "left")
+            right_dolp = rectify_polar_inputs(right_dolp_raw, right_aolp_raw, calibration, "right")
+        else:
+            left_dolp = rectify_dolp(left_dolp_raw, calibration, "left")
+            right_dolp = rectify_dolp(right_dolp_raw, calibration, "right")
         dolp0 = torch.as_tensor(left_dolp, device=device).float()[None].permute(0, 3, 1, 2)
         dolp1 = torch.as_tensor(right_dolp, device=device).float()[None].permute(0, 3, 1, 2)
         image0, image1, dolp0, dolp1 = padder.pad(image0, image1, dolp0, dolp1)
@@ -304,8 +322,11 @@ def main() -> None:
     if manifest_is_pim != is_pim:
         raise ValueError(
             f"Checkpoint model type is {'PIM' if is_pim else 'intensity-only'}, but "
-            f"manifest type is {'PIM (8 fields)' if manifest_is_pim else 'intensity-only'}"
+            f"manifest type is {'PIM (8/10 fields)' if manifest_is_pim else 'intensity-only'}"
         )
+    is_polar = is_pim and hasattr(model.base_model.feature, "polar_two_channel")
+    if is_polar and "rgb_aolp" not in samples[0]:
+        raise ValueError("DoLP+AoLP model requires a 10-field polarization manifest")
     calibration = load_calibration(args.calibration_file, alpha_override=alpha)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     dirs = {
@@ -332,6 +353,13 @@ def main() -> None:
             right_dolp_raw = cv2.imread(str(sample["nir_dolp"]), cv2.IMREAD_GRAYSCALE)
         else:
             left_dolp_raw = right_dolp_raw = None
+        if is_polar:
+            left_dolp_raw = read_polar_png(sample["rgb_dolp"])
+            right_dolp_raw = read_polar_png(sample["nir_dolp"])
+            left_aolp_raw = read_polar_png(sample["rgb_aolp"])
+            right_aolp_raw = read_polar_png(sample["nir_aolp"])
+        else:
+            left_aolp_raw = right_aolp_raw = None
         target = np.load(sample["disparity"], allow_pickle=False).astype(np.float32)
         target_mask_image = cv2.imread(str(sample["mask"]), cv2.IMREAD_UNCHANGED)
         if target_mask_image is None:
@@ -350,6 +378,7 @@ def main() -> None:
         left, right, prediction, prediction_valid = infer_pair(
             model, left_raw, right_raw, calibration, device, valid_iters,
             left_dolp_raw, right_dolp_raw,
+            left_aolp_raw, right_aolp_raw,
         )
         if prediction.shape != target.shape:
             raise ValueError(

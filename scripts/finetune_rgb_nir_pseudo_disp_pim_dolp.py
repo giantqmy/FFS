@@ -43,6 +43,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--nir-dir", type=Path, default=DEFAULT_DATA_ROOT / "NIRS0")
     parser.add_argument("--rgb-dolp-dir", type=Path, required=True)
     parser.add_argument("--nir-dolp-dir", type=Path, required=True)
+    parser.add_argument("--rgb-aolp-dir", type=Path)
+    parser.add_argument("--nir-aolp-dir", type=Path)
     parser.add_argument("--pseudo-root", type=Path, required=True)
     parser.add_argument(
         "--sparse-gt-dir", type=Path,
@@ -240,8 +242,16 @@ def main(
         "left RGB+RGB-DoLP; right NIR+NIR-DoLP; native 1/4 feature scale"
     ),
     dolp_normalization: str = "(DoLP / 255 - ImageNet mean) / ImageNet std",
+    dataset_class=RGBNIRDoLPPseudoDataset,
+    dataset_extra_args: tuple[str, ...] = (),
+    manifest_writer=save_manifest,
+    auxiliary_input: str = "grayscale PNG decoded to uint8 and repeated to 3 channels for FFS stem",
+    auxiliary_label: str = "DoLP",
 ) -> None:
     args = parse_args()
+    for name in dataset_extra_args:
+        if getattr(args, name) is None:
+            raise ValueError(f"--{name.replace('_', '-')} is required for this trainer")
     seed_everything(args.seed)
     metadata = read_pseudo_metadata(args.pseudo_root)
     metadata_alpha = float(metadata["alpha"])
@@ -250,10 +260,11 @@ def main(
         raise ValueError("--alpha must match pseudo metadata; labels remain on their original grid")
     calibration = load_calibration(args.calibration_file, alpha)
     verify_pseudo_geometry(metadata, calibration)
-    dataset = RGBNIRDoLPPseudoDataset(
+    dataset = dataset_class(
         args.rgb_dir, args.nir_dir, args.pseudo_root, args.sparse_gt_dir,
         calibration, args.max_disp,
         rgb_dolp_dir=args.rgb_dolp_dir, nir_dolp_dir=args.nir_dolp_dir,
+        **{name: getattr(args, name) for name in dataset_extra_args},
     )
     train_indices, val_indices = split_indices(dataset, args)
     dataset.set_sparse_eval_indices(val_indices)
@@ -267,13 +278,13 @@ def main(
     if valid_count == 0 or sparse_count == 0:
         raise RuntimeError(f"Data check failed: train pseudo={valid_count}, val sparse={sparse_count}")
     args.output.mkdir(parents=True, exist_ok=True)
-    save_manifest(args.output / "train.txt", dataset, train_indices)
-    save_manifest(args.output / "val.txt", dataset, val_indices)
+    manifest_writer(args.output / "train.txt", dataset, train_indices)
+    manifest_writer(args.output / "val.txt", dataset, val_indices)
     print(
         f"seed={args.seed}, train={len(train_indices)}, val={len(val_indices)}, "
         f"RGB={tuple(train_sample['left'].shape)}, NIR={tuple(train_sample['right'].shape)}, "
-        f"RGB_DoLP={tuple(train_sample['left_dolp'].shape)}, "
-        f"NIR_DoLP={tuple(train_sample['right_dolp'].shape)}, "
+        f"RGB_{auxiliary_label}={tuple(train_sample['left_dolp'].shape)}, "
+        f"NIR_{auxiliary_label}={tuple(train_sample['right_dolp'].shape)}, "
         f"pseudo_valid={valid_count}, sparse_eval_valid={sparse_count}, alpha={alpha}, "
         f"split_source={args.baseline_run or 'seeded random split'}", flush=True,
     )
@@ -318,7 +329,7 @@ def main(
         **vars(args),
         "architecture": architecture_name,
         "fusion": fusion_description,
-        "dolp_input": "grayscale PNG decoded to uint8 and repeated to 3 channels for FFS stem",
+        "dolp_input": auxiliary_input,
         "dolp_normalization": dolp_normalization,
         "fine_tuning": "full model, including both DoLP encoders and PIM fusion modules",
         "trainable_parameters": sum(parameter.numel() for parameter in model.parameters()),
