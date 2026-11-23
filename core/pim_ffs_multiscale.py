@@ -8,23 +8,42 @@ import torch
 from torch import nn
 
 from core.foundation_stereo import normalize_image
-from core.pim_fusion import DOLPPIMFeatureFusion
+from core.pim_fusion import DOLPPIMFeatureFusion, WaveletPIM
+
+
+class IntensityPrimaryDoLPResidualFusion(nn.Module):
+    """Keep the PIM intensity stream as the main path and add projected DoLP."""
+
+    def __init__(self, channels: int):
+        super().__init__()
+        self.pim = WaveletPIM(channels)
+        self.dolp_projection = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+
+    def forward(self, intensity: torch.Tensor, dolp: torch.Tensor) -> torch.Tensor:
+        intensity_feature, dolp_feature = self.pim(intensity, dolp)
+        return intensity_feature + self.dolp_projection(dolp_feature)
 
 
 class MultiScalePIMFeatureAdapter(nn.Module):
     """Fuse left/right intensity and DoLP features at all four FFS scales."""
 
-    def __init__(self, primary_feature: nn.Module, *, identity_init: bool = False):
+    def __init__(
+        self,
+        primary_feature: nn.Module,
+        *,
+        identity_init: bool = False,
+        fusion_type: type[nn.Module] = DOLPPIMFeatureFusion,
+    ):
         super().__init__()
         self.primary_feature = primary_feature
         self.dolp_feature_left = copy.deepcopy(primary_feature)
         self.dolp_feature_right = copy.deepcopy(primary_feature)
         self.d_out = list(primary_feature.d_out)
         self.fusion_left = nn.ModuleList(
-            DOLPPIMFeatureFusion(int(channels)) for channels in self.d_out
+            fusion_type(int(channels)) for channels in self.d_out
         )
         self.fusion_right = nn.ModuleList(
-            DOLPPIMFeatureFusion(int(channels)) for channels in self.d_out
+            fusion_type(int(channels)) for channels in self.d_out
         )
         if identity_init:
             self.residual_scale = nn.Parameter(torch.zeros(len(self.d_out)))
@@ -126,4 +145,19 @@ class FastFoundationStereoPIMMultiScaleIdentity(FastFoundationStereoPIMMultiScal
         self.base_model = base_model
         self.base_model.feature = MultiScalePIMFeatureAdapter(
             self.base_model.feature, identity_init=True
+        )
+
+
+class FastFoundationStereoPIMMultiScaleIntensityResidual(
+    FastFoundationStereoPIMMultiScaleIdentity
+):
+    """Four-scale PIM with intensity-primary and projected DoLP residual fusion."""
+
+    def __init__(self, base_model: nn.Module):
+        nn.Module.__init__(self)
+        self.base_model = base_model
+        self.base_model.feature = MultiScalePIMFeatureAdapter(
+            self.base_model.feature,
+            identity_init=True,
+            fusion_type=IntensityPrimaryDoLPResidualFusion,
         )
