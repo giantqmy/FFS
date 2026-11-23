@@ -14,7 +14,7 @@ from pathlib import Path
 
 import torch
 import yaml
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, Subset, default_collate
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -22,6 +22,7 @@ ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(ROOT))
 
 from core.pim_ffs import FastFoundationStereoPIM
+from stereo_crop_augmentation import RandomStereoCrop
 from finetune_rgb_nir_depth import seed_everything, sequence_loss, to_yamlable
 from finetune_rgb_nir_dolp_pim_pseudo_disp import RGBNIRDoLPPseudoDataset, save_manifest
 from finetune_rgb_nir_pseudo_disp import (
@@ -83,6 +84,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--check-data-only", action="store_true")
+    parser.add_argument(
+        "--random-crop", action="store_true",
+        help="Enable synchronized random cropping during training only",
+    )
+    parser.add_argument(
+        "--crop-size", type=int, nargs=2, metavar=("HEIGHT", "WIDTH"),
+        help="Crop size in pixels; each dimension must be a multiple of 32 and >= 64",
+    )
+    parser.add_argument(
+        "--crop-prob", type=float, default=1.0,
+        help="Probability of cropping a training batch; validation always uses full frames",
+    )
+    parser.add_argument("--crop-max-attempts", type=int, default=10)
     args = parser.parse_args(argv)
     if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0:
         parser.error("epochs and batch-size must be >= 1; lr must be positive")
@@ -98,6 +112,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("Require 0 < eval-min-depth < eval-max-depth")
     if args.limit is not None and args.limit < 2:
         parser.error("--limit must be >= 2")
+    if args.random_crop:
+        if args.crop_size is None:
+            parser.error("--random-crop requires --crop-size HEIGHT WIDTH")
+        try:
+            RandomStereoCrop(tuple(args.crop_size), args.crop_prob, args.crop_max_attempts)
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.crop_size is not None or args.crop_prob != 1.0 or args.crop_max_attempts != 10:
+        parser.error("Crop settings require --random-crop")
     if args.baseline_run is not None:
         if args.limit is not None:
             parser.error("--baseline-run cannot be combined with --limit")
@@ -166,6 +189,11 @@ def build_optimizer(model, args: argparse.Namespace):
 
 def run_phase(model, loader, optimizer, scaler, device, args, calibration, epoch, phase):
     training = phase == "train"
+    crop = RandomStereoCrop(
+        tuple(args.crop_size), args.crop_prob, args.crop_max_attempts,
+    ) if training and args.random_crop else None
+    crop_rng = random.Random(args.seed + epoch * 1000003)
+    cropped_batches = 0
     model.train(training)
     totals = {
         "count": 0, "abs_sum": 0.0, "sq_sum": 0.0,
@@ -176,6 +204,9 @@ def run_phase(model, loader, optimizer, scaler, device, args, calibration, epoch
     context = torch.enable_grad() if training else torch.no_grad()
     with context:
         for step, batch in enumerate(loader, start=1):
+            if crop is not None:
+                batch = crop(batch, crop_rng)
+                cropped_batches += int("crop_origin_xy" in batch)
             inputs = [
                 batch[name].to(device, non_blocking=True)
                 for name in ("left", "right", "left_dolp", "right_dolp")
@@ -211,11 +242,14 @@ def run_phase(model, loader, optimizer, scaler, device, args, calibration, epoch
                 print(
                     f"epoch {epoch}/{args.epochs} {phase} {step}/{len(loader)} "
                     f"loss={details['loss']:.6f} init_disp={details['loss_init_disp']:.6f} "
-                    f"iter_disp={details['loss_disp']:.6f}", flush=True,
+                    f"iter_disp={details['loss_disp']:.6f} "
+                    f"input_hw={tuple(batch['left'].shape[-2:])}", flush=True,
                 )
     result = {f"{phase}_loss": loss_sum / max(len(loader), 1)}
     count = totals["count"]
     if training:
+        if crop is not None:
+            result["train_cropped_batches"] = cropped_batches
         result["train_disp_mae_px"] = totals["abs_sum"] / count if count else None
         result["train_valid_pixels"] = count
     else:
@@ -270,6 +304,18 @@ def main(
     dataset.set_sparse_eval_indices(val_indices)
     train_sample = dataset[train_indices[0]]
     val_sample = dataset[val_indices[0]]
+    if args.random_crop:
+        crop = RandomStereoCrop(tuple(args.crop_size), args.crop_prob, args.crop_max_attempts)
+        crop.validate_size(*calibration["size"][::-1])
+        if args.crop_prob > 0.0:
+            checked_crop = RandomStereoCrop(tuple(args.crop_size), 1.0, args.crop_max_attempts)(
+                default_collate([train_sample]), random.Random(args.seed + 1000003),
+            )
+            print(
+                f"Crop check: train={tuple(checked_crop['left'].shape[-2:])}, "
+                f"valid_pixels={int(checked_crop['valid'].sum())}, "
+                f"validation_full_frame={tuple(val_sample['left'].shape[-2:])}", flush=True,
+            )
     valid_count = int(train_sample["valid"].sum())
     sparse_count = int((
         (val_sample["sparse_gt_depth"] >= args.eval_min_depth)
@@ -339,6 +385,14 @@ def main(
         "loss": "unchanged: initial SmoothL1 plus gamma-weighted iterative L1",
         "label": "fixed rectified pseudo disparity and original LR-consistency mask",
         "best_model_selection": "minimum validation sparse-LiDAR depth MAE",
+        "training_augmentation": {
+            "random_crop": args.random_crop,
+            "size_hw": args.crop_size,
+            "batch_probability": args.crop_prob if args.random_crop else 0.0,
+            "max_attempts": args.crop_max_attempts,
+            "disparity": "no rescaling; mask right correspondences outside crop",
+            "validation": "full rectified frames without random cropping",
+        },
     })
     (args.output / "run_config.json").write_text(
         json.dumps(run_config, indent=2, ensure_ascii=False), encoding="utf-8",
