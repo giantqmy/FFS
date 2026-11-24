@@ -1,10 +1,17 @@
 # Joint DoLP and linear AoLP PIM training
 
-The new entry point is
-`scripts/finetune_rgb_nir_pseudo_disp_pim_dolp.py --architecture polar`.
+The entry point for independent RGB/NIR encoders and random cropping is
+`scripts/finetune_rgb_nir_pim_all_separate_encoders_polar_crop.py`.
 It reuses the existing trainer's split, fixed pseudo-disparity labels, initial
 SmoothL1 and iterative L1 losses, optimizer, clipping, and sparse-LiDAR validation.
 Minimum validation depth MAE still selects `best_model.pt`.
+
+Training defaults to synchronized 384x512 random crops with probability 1.0.
+The same crop is applied to RGB, NIR, both two-channel polarization inputs,
+pseudo disparity and the valid mask. Cropping preserves pixel disparity units
+and masks correspondences that fall outside the right crop. Validation uses
+full rectified frames. Set `--crop-size HEIGHT WIDTH` and `--crop-prob` to
+override the crop settings.
 
 ## Input convention
 
@@ -44,13 +51,15 @@ consistently generated physical DoLP for both cameras before comparing runs.
 
 ## Architecture
 
-The intensity encoder remains shared by RGB/NIR. Independent left/right
-polarization encoders are copied from the initial FFS feature encoder. Their
-first convolution changes from 3 to 2 input channels. Each new input-channel
-kernel is initialized as the sum of the old three kernels divided by two;
-the bias and all subsequent weights are copied. This preserves the first
-convolution response when all original/new input channels contain the same
-value. Both polarization channels remain trainable.
+The original polar entry point shares its intensity encoder between RGB/NIR.
+The all-feature fine-tuning entry point uses independent RGB and NIR intensity
+encoders, initialized from identical copies of the pretrained FFS feature
+weights. The left and right polarization encoders are independently copied
+from the initial feature encoder. Their first convolution changes from 3 to
+2 input channels. Each new input-channel kernel is initialized as the sum of
+the old three kernels divided by two; the bias and subsequent weights are
+copied. Both intensity encoders, both polarization encoders, both PIM stacks,
+outer residual gates and the stereo network remain trainable.
 
 At each native x4/x8/x16/x32 feature scale and for each camera:
 
@@ -72,7 +81,7 @@ Run from the FFS repository root, using the same initial serialized FFS model
 and baseline split as the previous DoLP-only experiment:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pseudo_disp_pim_dolp.py --architecture polar \
+CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pim_all_separate_encoders_polar_crop.py \
   --rgb-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0" \
   --nir-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0" \
   --rgb-dolp-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0_dolp" \
@@ -84,11 +93,18 @@ CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pseudo_disp_pim_dolp.py -
   --model "./weights/23-36-37/model_best_bp2_serialize.pth" \
   --calibration-file "./demo_data/rgb_nir_stereo_calibration.json" \
   --baseline-run "./finetune_infinidepth_mask_v1_epoch10" \
-  --output "./finetune_pim_dolp_aolp_multiscale_identity_epoch5" \
+  --output "./finetune_pim_all_separate_encoders_polar_crop384x512" \
   --epochs 5 --batch-size 1 --workers 4 --lr 1e-5 \
   --weight-decay 1e-5 --valid-iters 22 --max-disp 192 \
-  --eval-min-depth 0.1 --eval-max-depth 200 --seed 17 --gpu 0
+  --eval-min-depth 0.1 --eval-max-depth 200 --seed 17 --gpu 0 \
+  --random-crop --crop-size 384 512 --crop-prob 1.0 --crop-max-attempts 10
 ```
+
+The shared `--architecture polar` trainer remains available for full-frame runs
+with a shared RGB/NIR intensity encoder. To opt into the separated encoders and
+random crop while using the shared trainer, pass
+`--separate-encoders --random-crop --crop-size 384 512`. The dedicated entry
+above enables these options by default.
 
 Append `--check-data-only` for geometry, path matching, split and first train/val
 sample checks without model loading or GPU training. Missing AoLP files cause
@@ -113,7 +129,7 @@ Synchronize all of these files to their corresponding server repository paths:
 - `core/polar_inputs.py`
 - `core/polar_pim_ffs.py`
 - `scripts/rgb_nir_polar_dataset.py`
-- `scripts/finetune_rgb_nir_pseudo_disp_pim_polar_multiscale_identity.py`
+- `scripts/finetune_rgb_nir_pim_all_separate_encoders_polar_crop.py`
 - Updated `scripts/finetune_rgb_nir_pseudo_disp_pim_dolp.py`
 - Updated `scripts/infer_rgb_nir_pseudo_val.py`
 - Updated `scripts/infer_rgb_nir_multi_model_val.py`
@@ -127,8 +143,8 @@ DoLP-only and DoLP+AoLP models using the new ten-field validation manifest:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python scripts/infer_rgb_nir_multi_model_val.py \
-  --net Polar "./finetune_pim_dolp_aolp_multiscale_identity_epoch5/best_model.pt" \
-  --val-manifest "./finetune_pim_dolp_aolp_multiscale_identity_epoch5/val.txt" \
+  --net Polar "./finetune_pim_all_separate_encoders_polar_crop384x512/best_model.pt" \
+  --val-manifest "./finetune_pim_all_separate_encoders_polar_crop384x512/val.txt" \
   --base-model "./weights/23-36-37/model_best_bp2_serialize.pth" \
   --calibration-file "./demo_data/rgb_nir_stereo_calibration.json" \
   --output-dir "./polar_val" --gpu 0
