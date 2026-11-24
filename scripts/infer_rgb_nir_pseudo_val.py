@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.utils.utils import InputPadder  # noqa: E402
 from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
+from core.dual_cost_ffs import FastFoundationStereoDualCost  # noqa: E402
 from core.rgb_nir_separate_features import SeparateRGBNIRFeatures, separate_rgb_nir_features  # noqa: E402
 from core.polar_pim_ffs import FastFoundationStereoPolarPIM  # noqa: E402
 from core.polar_inputs import read_polar_png, rectify_polar_inputs  # noqa: E402
@@ -126,13 +127,16 @@ def load_model_and_settings(args: argparse.Namespace, device: torch.device):
     alpha = args.alpha if args.alpha is not None else checkpoint_alpha
 
     state_dict = checkpoint["model"]
-    is_pim = any(name.startswith("base_model.feature.fusion_") for name in state_dict)
+    is_dual_cost = "dual_cost_volume" in state_dict
+    is_pim = is_dual_cost or any(name.startswith("base_model.feature.fusion_") for name in state_dict)
     is_multiscale_pim = any(
         name.startswith("base_model.feature.fusion_left.0.") for name in state_dict
     )
     is_identity_multiscale_pim = "base_model.feature.residual_scale" in state_dict
     model = torch.load(args.base_model, map_location="cpu", weights_only=False)
-    if any(name.startswith("feature.rgb_feature.") for name in state_dict):
+    if is_dual_cost:
+        model = FastFoundationStereoDualCost(model)
+    elif any(name.startswith("feature.rgb_feature.") for name in state_dict):
         model = separate_rgb_nir_features(model)
     elif "base_model.feature.polar_two_channel" in state_dict:
         model = FastFoundationStereoPolarPIM(model)
@@ -182,9 +186,9 @@ def infer_pair(
     is_pim = left_dolp_raw is not None or right_dolp_raw is not None
     if is_pim:
         if left_dolp_raw is None or right_dolp_raw is None:
-            raise ValueError("PIM inference requires both left and right DoLP images")
+            raise ValueError("Polarization inference requires both left and right DoLP images")
         adapter = model.base_model.feature
-        if hasattr(adapter, "polar_two_channel"):
+        if hasattr(model, "polar_two_channel") or hasattr(adapter, "polar_two_channel"):
             if left_aolp_raw is None or right_aolp_raw is None:
                 raise ValueError("DoLP+AoLP model requires both raw AoLP images")
             left_dolp = rectify_polar_inputs(left_dolp_raw, left_aolp_raw, calibration, "left")
@@ -324,13 +328,18 @@ def main() -> None:
     torch.cuda.set_device(args.gpu)
     device = torch.device(f"cuda:{args.gpu}")
     model, valid_iters, max_disp, alpha, is_pim = load_model_and_settings(args, device)
+    model_type = "dual-cost" if isinstance(model, FastFoundationStereoDualCost) else (
+        "PIM" if is_pim else "intensity-only"
+    )
     manifest_is_pim = "rgb_dolp" in samples[0]
     if manifest_is_pim != is_pim:
         raise ValueError(
-            f"Checkpoint model type is {'PIM' if is_pim else 'intensity-only'}, but "
+            f"Checkpoint model type is {model_type}, but "
             f"manifest type is {'PIM (8/10 fields)' if manifest_is_pim else 'intensity-only'}"
         )
-    is_polar = is_pim and hasattr(model.base_model.feature, "polar_two_channel")
+    is_polar = is_pim and (
+        hasattr(model, "polar_two_channel") or hasattr(model.base_model.feature, "polar_two_channel")
+    )
     if is_polar and "rgb_aolp" not in samples[0]:
         raise ValueError("DoLP+AoLP model requires a 10-field polarization manifest")
     calibration = load_calibration(args.calibration_file, alpha_override=alpha)
@@ -344,7 +353,7 @@ def main() -> None:
 
     logging.info(
         "Validation samples=%d, model=%s, valid_iters=%d, max_disp=%d, alpha=%.6g",
-        len(samples), "PIM" if is_pim else "intensity-only",
+        len(samples), model_type,
         valid_iters, max_disp, calibration["alpha"],
     )
     totals = {"valid_pixels": 0, "abs_error_sum": 0.0, "bad1_count": 0, "bad3_count": 0}
@@ -436,7 +445,7 @@ def main() -> None:
         "rectification_alpha": calibration["alpha"],
         "valid_iters": valid_iters,
         "max_disp": max_disp,
-        "model_type": "PIM" if is_pim else "intensity-only",
+        "model_type": model_type,
         "requested_samples": len(samples),
         "processed_samples": len(records),
         "valid_pixels": count,

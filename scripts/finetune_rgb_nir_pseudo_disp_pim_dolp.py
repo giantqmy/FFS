@@ -28,6 +28,7 @@ from core.pim_ffs_multiscale import (
     FastFoundationStereoPIMMultiScaleIdentityUnitRange,
 )
 from core.polar_pim_ffs import FastFoundationStereoPolarPIM
+from core.dual_cost_ffs import FastFoundationStereoDualCost
 from core.rgb_nir_separate_features import SeparateRGBNIRFeatures
 from rgb_nir_polar_dataset import RGBNIRPolarPseudoDataset, save_polar_manifest
 from stereo_crop_augmentation import RandomStereoCrop
@@ -94,7 +95,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--check-data-only", action="store_true")
     parser.add_argument(
         "--architecture",
-        choices=("single-scale", "multiscale", "multiscale-identity", "multiscale-unit-range", "polar"),
+        choices=("single-scale", "multiscale", "multiscale-identity", "multiscale-unit-range", "polar", "dual-cost"),
         default="single-scale",
     )
     parser.add_argument(
@@ -115,6 +116,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--crop-max-attempts", type=int, default=10)
     args = parser.parse_args(argv)
+    if args.architecture == "dual-cost" and args.separate_encoders:
+        parser.error("--architecture dual-cost uses shared RGB/NIR and shared polarization encoders")
+    if args.architecture in ("polar", "dual-cost") and (
+        args.rgb_aolp_dir is None or args.nir_aolp_dir is None
+    ):
+        parser.error("Polarization training requires --rgb-aolp-dir and --nir-aolp-dir")
     if args.output is None:
         args.output = {
             "single-scale": DEFAULT_OUTPUT,
@@ -122,6 +129,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "multiscale-identity": ROOT / "finetune_rgb_nir_pim_dolp_multiscale_identity",
             "multiscale-unit-range": ROOT / "finetune_pim_dolp_multiscale_identity_unit_range",
             "polar": ROOT / "finetune_pim_polar_multiscale_identity",
+            "dual-cost": ROOT / "finetune_rgb_nir_dual_cost_polar",
         }[args.architecture]
         if args.separate_encoders:
             args.output = args.output.with_name(args.output.name + "_separate_encoders")
@@ -202,8 +210,11 @@ def build_optimizer(model, args: argparse.Namespace):
         return torch.optim.AdamW(
             model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
         )
-    adapter = model.base_model.feature
-    encoders = (adapter.primary_feature, adapter.dolp_feature_left, adapter.dolp_feature_right)
+    if isinstance(model, FastFoundationStereoDualCost):
+        encoders = (model.base_model.feature, model.polar_branch.feature)
+    else:
+        adapter = model.base_model.feature
+        encoders = (adapter.primary_feature, adapter.dolp_feature_left, adapter.dolp_feature_right)
     feature_params = [parameter for encoder in encoders for parameter in encoder.parameters()]
     feature_ids = {id(parameter) for parameter in feature_params}
     other_params = [parameter for parameter in model.parameters() if id(parameter) not in feature_ids]
@@ -317,6 +328,7 @@ def main(
             "multiscale-identity": FastFoundationStereoPIMMultiScaleIdentity,
             "multiscale-unit-range": FastFoundationStereoPIMMultiScaleIdentityUnitRange,
             "polar": FastFoundationStereoPolarPIM,
+            "dual-cost": FastFoundationStereoDualCost,
         }[args.architecture]
         architecture_name = f"FFS_{args.architecture}_PIM"
         fusion_description = (
@@ -330,13 +342,19 @@ def main(
             )
         if args.architecture == "multiscale-unit-range":
             dolp_normalization = "DoLP / 255; three identical channels in [0,1]"
-        if args.architecture == "polar":
+        if args.architecture in ("polar", "dual-cost"):
             dataset_class = RGBNIRPolarPseudoDataset
             dataset_extra_args = ("rgb_aolp_dir", "nir_aolp_dir")
             manifest_writer = save_polar_manifest
             auxiliary_label = "DoLP_AoLP"
             dolp_normalization = "DoLP=PNG/255; AoLP=2*PNG/255-1"
             auxiliary_input = "two channels [DoLP in 0..1, shifted linear AoLP in -1..1]"
+        if args.architecture == "dual-cost":
+            architecture_name = "FFS_separate_intensity_polar_cost_volumes_shared_stereo_encoders"
+            fusion_description = (
+                "independent intensity and polarization GWC+concat volumes and FFS aggregation; "
+                "concatenate separately sampled geometry evidence at each GRU update"
+            )
     if args.separate_encoders:
         architecture_name += "_independent_RGB_NIR_intensity_encoders"
     for name in dataset_extra_args:
@@ -393,7 +411,7 @@ def main(
     if args.check_data_only:
         return
     if not torch.cuda.is_available():
-        raise RuntimeError("DoLP-PIM fine-tuning requires a CUDA GPU")
+        raise RuntimeError("RGB/NIR polarization fine-tuning requires a CUDA GPU")
     if not 0 <= args.gpu < torch.cuda.device_count():
         raise ValueError(f"Invalid GPU {args.gpu}; CUDA device count={torch.cuda.device_count()}")
     torch.cuda.set_device(args.gpu)
@@ -437,7 +455,14 @@ def main(
         "fusion": fusion_description,
         "dolp_input": auxiliary_input,
         "dolp_normalization": dolp_normalization,
-        "fine_tuning": "full model, including both DoLP encoders and PIM fusion modules",
+        "fine_tuning": "full model including all intensity/polarization encoder and matching parameters",
+        **({
+            "polarization_encoders": "shared left/right weights, independent from intensity encoder",
+            "context_source": "left intensity features from shared RGB/NIR encoder",
+            "initial_disparity_source": "intensity cost volume",
+            "motion_initialization": "pretrained intensity columns and zero polarization columns",
+            "cost_volumes": "two independent GWC+concatenation volumes with separate 3D aggregation",
+        } if args.architecture == "dual-cost" else {}),
         "trainable_parameters": sum(parameter.numel() for parameter in model.parameters()),
         "rectification_alpha": alpha,
         "fx_rectified": calibration["fx"],

@@ -21,6 +21,7 @@ ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(ROOT))
 
 from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
+from core.dual_cost_ffs import FastFoundationStereoDualCost  # noqa: E402
 from core.rgb_nir_separate_features import SeparateRGBNIRFeatures, separate_rgb_nir_features  # noqa: E402
 from core.polar_pim_ffs import FastFoundationStereoPolarPIM  # noqa: E402
 from core.polar_inputs import read_polar_png  # noqa: E402
@@ -110,19 +111,22 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
         raise ValueError(f"Expected training checkpoint containing a 'model' state dict: {path}")
     config = checkpoint.get("run_config", {})
     state_dict = checkpoint["model"]
-    is_pim = any(key.startswith("base_model.feature.fusion_") for key in state_dict)
+    is_dual_cost = "dual_cost_volume" in state_dict
+    is_pim = is_dual_cost or any(key.startswith("base_model.feature.fusion_") for key in state_dict)
     is_multiscale_pim = any(
         key.startswith("base_model.feature.fusion_left.0.") for key in state_dict
     )
     is_identity_multiscale_pim = "base_model.feature.residual_scale" in state_dict
     info = {
         "is_pim": is_pim,
+        "is_dual_cost": is_dual_cost,
+        "model_type": "dual-cost" if is_dual_cost else ("PIM" if is_pim else "intensity-only"),
         "separate_rgb_nir": any(key.startswith("feature.rgb_feature.") for key in state_dict),
         "separate_pim_rgb_nir": any(
             key.startswith("base_model.feature.primary_feature.rgb_feature.") for key in state_dict
         ),
         "is_unit_range_pim": "base_model.feature.dolp_unit_range" in state_dict,
-        "is_polar_pim": "base_model.feature.polar_two_channel" in state_dict,
+        "is_polar_pim": is_dual_cost or "base_model.feature.polar_two_channel" in state_dict,
         "is_multiscale_pim": is_multiscale_pim,
         "is_identity_multiscale_pim": is_identity_multiscale_pim,
         "valid_iters": int(
@@ -142,7 +146,9 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
 def load_model(info: dict, checkpoint_path: Path, base_model_path: Path, device: torch.device):
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     model = torch.load(base_model_path, map_location="cpu", weights_only=False)
-    if info["separate_rgb_nir"]:
+    if info.get("is_dual_cost", False):
+        model = FastFoundationStereoDualCost(model)
+    elif info["separate_rgb_nir"]:
         model = separate_rgb_nir_features(model)
     elif info["is_polar_pim"]:
         model = FastFoundationStereoPolarPIM(model)
@@ -297,7 +303,7 @@ def main() -> None:
     for model_index, net in enumerate(nets, 1):
         logging.info(
             "Loading model %d/%d: %s (%s)", model_index, len(nets), net["name"],
-            "PIM" if net["is_pim"] else "intensity-only",
+            net["model_type"],
         )
         model = None if args.reuse_predictions else load_model(net, net["path"], args.base_model, device)
         totals = {"valid_pixels": 0, "abs_error_sum": 0.0, "bad1_count": 0, "bad3_count": 0}
@@ -382,7 +388,7 @@ def main() -> None:
         count = totals["valid_pixels"]
         summaries[net["name"]] = {
             "checkpoint": str(net["path"]),
-            "model_type": "PIM" if net["is_pim"] else "intensity-only",
+            "model_type": net["model_type"],
             "valid_iters": net["valid_iters"],
             "max_disp": net["max_disp"],
             "valid_pixels": count,
@@ -436,7 +442,7 @@ def main() -> None:
             panels.append(
                 add_title(
                     colorize(prediction, valid, float(low), float(high)),
-                    f"{net['name']} ({'PIM' if net['is_pim'] else 'INTENSITY'})",
+                    f"{net['name']} ({net['model_type']})",
                 )
             )
         imageio.imwrite(
