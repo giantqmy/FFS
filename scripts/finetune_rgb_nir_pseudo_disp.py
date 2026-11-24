@@ -125,6 +125,21 @@ def baseline_split_indices(dataset, directory: Path) -> tuple[list[int], list[in
     return splits[0], splits[1]
 
 
+def configure_frozen_modules(model: torch.nn.Module, module_paths: tuple[str, ...]):
+    frozen = []
+    for path in module_paths:
+        module = model.get_submodule(path)
+        module.requires_grad_(False)
+        module.eval()
+        frozen.append((path, module))
+    return frozen
+
+
+def keep_frozen_modules_eval(frozen_modules) -> None:
+    for unused_path, module in frozen_modules:
+        module.eval()
+
+
 def read_pseudo_metadata(pseudo_root: Path) -> dict:
     path = pseudo_root / "metadata.json"
     if not path.is_file():
@@ -444,7 +459,12 @@ def sparse_depth_metrics(
     }
 
 
-def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_encoder") -> None:
+def main(
+    *,
+    model_transform=None,
+    architecture_name: str = "FFS_shared_RGB_NIR_encoder",
+    freeze_module_paths: tuple[str, ...] = (),
+) -> None:
     args = parse_args()
     seed_everything(args.seed)
     metadata = read_pseudo_metadata(args.pseudo_root)
@@ -522,25 +542,34 @@ def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_e
     if model_transform is not None:
         model = model_transform(model)
         model.requires_grad_(True)
+    frozen_modules = configure_frozen_modules(model, freeze_module_paths)
     model.args.valid_iters = args.valid_iters
     model.args.max_disp = int(args.max_disp)
     model.to(device).train()
 
     if args.feature_lr is None:
+        trainable_parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+        if not trainable_parameters:
+            raise RuntimeError("No trainable model parameters remain")
         optimizer = torch.optim.AdamW(
-            model.parameters(), lr=args.lr, weight_decay=args.weight_decay
+            trainable_parameters, lr=args.lr, weight_decay=args.weight_decay
         )
     else:
         feature_params = list(model.feature.parameters())
         feature_ids = {id(parameter) for parameter in feature_params}
-        stereo_params = [
-            parameter for parameter in model.parameters() if id(parameter) not in feature_ids
-        ]
+        feature_params = [parameter for parameter in feature_params if parameter.requires_grad]
+        stereo_params = [parameter for parameter in model.parameters()
+                         if parameter.requires_grad and id(parameter) not in feature_ids]
+        trainable_parameters = feature_params + stereo_params
+        if not trainable_parameters:
+            raise RuntimeError("No trainable model parameters remain")
+        parameter_groups = []
+        if feature_params:
+            parameter_groups.append({"params": feature_params, "lr": args.feature_lr})
+        if stereo_params:
+            parameter_groups.append({"params": stereo_params, "lr": args.lr})
         optimizer = torch.optim.AdamW(
-            [
-                {"params": feature_params, "lr": args.feature_lr},
-                {"params": stereo_params, "lr": args.lr},
-            ],
+            parameter_groups,
             weight_decay=args.weight_decay,
         )
         print(
@@ -599,6 +628,11 @@ def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_e
         ),
         "best_model_selection": "minimum validation sparse-LiDAR depth MAE",
         "architecture": architecture_name,
+        "frozen_modules": [path for path, unused_module in frozen_modules],
+        "trainable_parameter_count": sum(parameter.numel() for parameter in trainable_parameters),
+        "frozen_parameter_count": sum(
+            parameter.numel() for parameter in model.parameters() if not parameter.requires_grad
+        ),
         "input_normalization": "original FFS ImageNet normalization for both RGB and NIR",
         "training_augmentation": "none; full rectified frames without random cropping",
     }
@@ -612,6 +646,7 @@ def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_e
         epoch_result = {"epoch": epoch + 1}
         for phase, loader in (("train", train_loader), ("val", val_loader)):
             model.train(phase == "train")
+            keep_frozen_modules_eval(frozen_modules)
             loss_sum = 0.0
             batches = 0
             disparity_totals = {"count": 0, "abs_sum": 0.0, "bad1": 0, "bad3": 0}
@@ -654,7 +689,7 @@ def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_e
                     if phase == "train":
                         scaler.scale(loss).backward()
                         scaler.unscale_(optimizer)
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        torch.nn.utils.clip_grad_norm_(trainable_parameters, 1.0)
                         scaler.step(optimizer)
                         scaler.update()
 
