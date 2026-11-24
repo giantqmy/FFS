@@ -32,6 +32,7 @@ DEFAULT_DATA_ROOT = Path("/media/ddc/新加卷/hys/qmy/depth/data")
 DEFAULT_MODEL = ROOT / "weights" / "23-36-37" / "model_best_bp2_serialize.pth"
 DEFAULT_CALIBRATION = ROOT / "demo_data" / "rgb_nir_stereo_calibration.json"
 DEFAULT_OUTPUT = ROOT / "finetune_rgb_nir_pseudo_disp"
+DEFAULT_EPOCHS = 20
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,8 +62,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument(
+        "--baseline-run", type=Path,
+        help="Reuse train.txt and val.txt timestamp keys from a previous intensity run",
+    )
     parser.add_argument("--gpu", type=int, default=0)
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--lr", type=float, default=1e-5)
@@ -91,7 +96,33 @@ def parse_args() -> argparse.Namespace:
         parser.error("--val-fraction must be between 0 and 1")
     if args.limit is not None and args.limit < 2:
         parser.error("--limit must be at least 2")
+    if args.baseline_run is not None:
+        if args.limit is not None:
+            parser.error("--baseline-run cannot be combined with --limit")
+        if args.output.resolve() == args.baseline_run.resolve():
+            parser.error("--output must differ from --baseline-run")
     return args
+
+
+def baseline_split_indices(dataset, directory: Path) -> tuple[list[int], list[int]]:
+    indexed = {sample[-1]: index for index, sample in enumerate(dataset.samples)}
+    splits = []
+    for name in ("train.txt", "val.txt"):
+        path = directory / name
+        keys = [
+            line.split("\t", 1)[0].strip()
+            for line in path.read_text(encoding="utf-8-sig").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        if not keys or len(keys) != len(set(keys)):
+            raise ValueError(f"Baseline split must contain unique sample keys: {path}")
+        missing = set(keys) - set(indexed)
+        if missing:
+            raise ValueError(f"Baseline keys missing from current dataset: {sorted(missing)[:5]}")
+        splits.append([indexed[key] for key in keys])
+    if set(splits[0]) & set(splits[1]):
+        raise ValueError("Baseline training and validation samples overlap")
+    return splits[0], splits[1]
 
 
 def read_pseudo_metadata(pseudo_root: Path) -> dict:
@@ -413,7 +444,7 @@ def sparse_depth_metrics(
     }
 
 
-def main() -> None:
+def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_encoder") -> None:
     args = parse_args()
     seed_everything(args.seed)
     metadata = read_pseudo_metadata(args.pseudo_root)
@@ -439,6 +470,8 @@ def main() -> None:
         raise RuntimeError("At least two matched samples are required")
     val_count = min(len(indices) - 1, max(1, int(len(indices) * args.val_fraction)))
     val_indices, train_indices = indices[:val_count], indices[val_count:]
+    if args.baseline_run is not None:
+        train_indices, val_indices = baseline_split_indices(dataset, args.baseline_run)
     dataset.set_sparse_eval_indices(val_indices)
     args.output.mkdir(parents=True, exist_ok=True)
     save_manifest(args.output / "train.txt", dataset, train_indices)
@@ -486,6 +519,9 @@ def main() -> None:
         raise RuntimeError(
             f"Missing model dependency '{error.name}'. Install this repository's requirements."
         ) from error
+    if model_transform is not None:
+        model = model_transform(model)
+        model.requires_grad_(True)
     model.args.valid_iters = args.valid_iters
     model.args.max_disp = int(args.max_disp)
     model.to(device).train()
@@ -551,6 +587,7 @@ def main() -> None:
         "model": str(args.model),
         "resume": None if args.resume is None else str(args.resume),
         "output": str(args.output),
+        "baseline_run": None if args.baseline_run is None else str(args.baseline_run),
         "rectification_alpha": alpha,
         "fx_rectified": calibration["fx"],
         "baseline_m": calibration["baseline"],
@@ -561,6 +598,9 @@ def main() -> None:
             "depth: MAE, RMSE, delta1, delta2, delta3"
         ),
         "best_model_selection": "minimum validation sparse-LiDAR depth MAE",
+        "architecture": architecture_name,
+        "input_normalization": "original FFS ImageNet normalization for both RGB and NIR",
+        "training_augmentation": "none; full rectified frames without random cropping",
     }
     (args.output / "run_config.json").write_text(
         json.dumps(to_yamlable(run_config), indent=2, ensure_ascii=False), encoding="utf-8"

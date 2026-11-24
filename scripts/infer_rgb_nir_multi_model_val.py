@@ -21,6 +21,7 @@ ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(ROOT))
 
 from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
+from core.rgb_nir_separate_features import separate_rgb_nir_features  # noqa: E402
 from core.polar_pim_ffs import FastFoundationStereoPolarPIM  # noqa: E402
 from core.polar_inputs import read_polar_png  # noqa: E402
 from core.pim_ffs_multiscale import (  # noqa: E402
@@ -116,6 +117,7 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
     is_identity_multiscale_pim = "base_model.feature.residual_scale" in state_dict
     info = {
         "is_pim": is_pim,
+        "separate_rgb_nir": any(key.startswith("feature.rgb_feature.") for key in state_dict),
         "is_unit_range_pim": "base_model.feature.dolp_unit_range" in state_dict,
         "is_polar_pim": "base_model.feature.polar_two_channel" in state_dict,
         "is_multiscale_pim": is_multiscale_pim,
@@ -137,7 +139,9 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
 def load_model(info: dict, checkpoint_path: Path, base_model_path: Path, device: torch.device):
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     model = torch.load(base_model_path, map_location="cpu", weights_only=False)
-    if info["is_polar_pim"]:
+    if info["separate_rgb_nir"]:
+        model = separate_rgb_nir_features(model)
+    elif info["is_polar_pim"]:
         model = FastFoundationStereoPolarPIM(model)
     elif info["is_unit_range_pim"]:
         model = FastFoundationStereoPIMMultiScaleIdentityUnitRange(model)

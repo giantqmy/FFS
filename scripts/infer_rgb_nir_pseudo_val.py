@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.utils.utils import InputPadder  # noqa: E402
 from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
+from core.rgb_nir_separate_features import separate_rgb_nir_features  # noqa: E402
 from core.polar_pim_ffs import FastFoundationStereoPolarPIM  # noqa: E402
 from core.polar_inputs import read_polar_png, rectify_polar_inputs  # noqa: E402
 from core.pim_ffs_multiscale import (  # noqa: E402
@@ -131,7 +132,9 @@ def load_model_and_settings(args: argparse.Namespace, device: torch.device):
     )
     is_identity_multiscale_pim = "base_model.feature.residual_scale" in state_dict
     model = torch.load(args.base_model, map_location="cpu", weights_only=False)
-    if "base_model.feature.polar_two_channel" in state_dict:
+    if any(name.startswith("feature.rgb_feature.") for name in state_dict):
+        model = separate_rgb_nir_features(model)
+    elif "base_model.feature.polar_two_channel" in state_dict:
         model = FastFoundationStereoPolarPIM(model)
     elif "base_model.feature.dolp_unit_range" in state_dict:
         model = FastFoundationStereoPIMMultiScaleIdentityUnitRange(model)
