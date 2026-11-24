@@ -1,7 +1,7 @@
 # Joint DoLP and linear AoLP PIM training
 
 The new entry point is
-`scripts/finetune_rgb_nir_pseudo_disp_pim_polar_multiscale_identity.py`.
+`scripts/finetune_rgb_nir_pseudo_disp_pim_dolp.py --architecture polar`.
 It reuses the existing trainer's split, fixed pseudo-disparity labels, initial
 SmoothL1 and iterative L1 losses, optimizer, clipping, and sparse-LiDAR validation.
 Minimum validation depth MAE still selects `best_model.pt`.
@@ -72,7 +72,7 @@ Run from the FFS repository root, using the same initial serialized FFS model
 and baseline split as the previous DoLP-only experiment:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pseudo_disp_pim_polar_multiscale_identity.py \
+CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pseudo_disp_pim_dolp.py --architecture polar \
   --rgb-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0" \
   --nir-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0" \
   --rgb-dolp-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0_dolp" \

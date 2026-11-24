@@ -444,6 +444,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--check-data-only", action="store_true")
+    parser.add_argument("--sparse-lidar-validation", action="store_true", help="Report depth metrics against --sparse-gt-dir")
+    parser.add_argument("--require-independent-sparse-gt", action="store_true", help="Require independent sparse LiDAR labels for validation")
     args = parser.parse_args()
     if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0:
         parser.error("epochs and batch-size must be >= 1; lr must be positive")
@@ -458,11 +460,15 @@ def parse_args() -> argparse.Namespace:
 
 def main(
     *,
-    sparse_lidar_validation: bool = False,
-    require_independent_sparse_gt: bool = False,
+    sparse_lidar_validation: bool | None = None,
+    require_independent_sparse_gt: bool | None = None,
 ) -> None:
     args = parse_args()
-    if require_independent_sparse_gt and args.sparse_gt_dir is None:
+    if sparse_lidar_validation is not None:
+        args.sparse_lidar_validation = sparse_lidar_validation
+    if require_independent_sparse_gt is not None:
+        args.require_independent_sparse_gt = require_independent_sparse_gt
+    if args.require_independent_sparse_gt and args.sparse_gt_dir is None:
         raise ValueError(
             "This training entry requires --sparse-gt-dir for independent "
             "sparse-LiDAR validation"
@@ -582,7 +588,7 @@ def main(
         optimizer.load_state_dict(checkpoint["optimizer"])
         scaler.load_state_dict(checkpoint["scaler"])
         start_epoch = int(checkpoint["epoch"])
-        best_key = "best_val_depth_mae_m" if sparse_lidar_validation else "best_val"
+        best_key = "best_val_depth_mae_m" if args.sparse_lidar_validation else "best_val"
         best_val = float(checkpoint.get(best_key, best_val))
         history = list(checkpoint.get("history", []))
 
@@ -616,11 +622,11 @@ def main(
         "validation_metrics": (
             "MAE, RMSE, delta1, delta2, delta3 only at nonzero validation "
             "sparse-LiDAR ground-truth pixels"
-            if sparse_lidar_validation else "legacy label-based depth/disparity metrics"
+            if args.sparse_lidar_validation else "legacy label-based depth/disparity metrics"
         ),
         "best_model_selection": (
             "minimum validation sparse-LiDAR depth MAE"
-            if sparse_lidar_validation else "minimum validation loss"
+            if args.sparse_lidar_validation else "minimum validation loss"
         ),
     }
     (args.output / "run_config.json").write_text(
@@ -634,7 +640,7 @@ def main(
             loss_sum = 0.0
             batches = 0
             skipped_empty_batches = 0
-            if sparse_lidar_validation:
+            if args.sparse_lidar_validation:
                 totals = {
                     "count": 0, "abs_sum": 0.0, "sq_sum": 0.0,
                     "delta1": 0, "delta2": 0, "delta3": 0,
@@ -676,14 +682,14 @@ def main(
                         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                         scaler.step(optimizer)
                         scaler.update()
-                    if sparse_lidar_validation and phase == "val":
+                    if args.sparse_lidar_validation and phase == "val":
                         metrics = sparse_lidar_depth_metrics(
                             predictions[-1], eval_depth, eval_valid, focal_baseline,
                             args.eval_min_depth, args.eval_max_depth,
                         )
                         for name in totals:
                             totals[name] += metrics[name]
-                    elif not sparse_lidar_validation:
+                    elif not args.sparse_lidar_validation:
                         metrics = final_metrics(
                             predictions[-1], gt_depth, gt_disp, valid, focal_baseline
                         )
@@ -704,7 +710,7 @@ def main(
                     f"{skipped_empty_batches} empty-supervision batches",
                     flush=True,
                 )
-            if sparse_lidar_validation and phase == "val":
+            if args.sparse_lidar_validation and phase == "val":
                 count = totals["count"]
                 epoch_result["val_depth_mae_m"] = (
                     totals["abs_sum"] / count if count else None
@@ -715,7 +721,7 @@ def main(
                 epoch_result["val_delta1"] = totals["delta1"] / count if count else None
                 epoch_result["val_delta2"] = totals["delta2"] / count if count else None
                 epoch_result["val_delta3"] = totals["delta3"] / count if count else None
-            elif not sparse_lidar_validation:
+            elif not args.sparse_lidar_validation:
                 count = totals["count"]
                 epoch_result[f"{phase}_depth_mae_m"] = totals["depth_abs"] / count if count else None
                 epoch_result[f"{phase}_depth_rmse_m"] = (totals["depth_sq"] / count) ** 0.5 if count else None
@@ -725,7 +731,7 @@ def main(
         history.append(epoch_result)
         selection_metric = (
             epoch_result["val_depth_mae_m"]
-            if sparse_lidar_validation else epoch_result["val_loss"]
+            if args.sparse_lidar_validation else epoch_result["val_loss"]
         )
         if selection_metric is None:
             raise RuntimeError("Validation produced no valid sparse-LiDAR depth pixels")
@@ -735,7 +741,7 @@ def main(
                 "model": model.state_dict(), "epoch": epoch + 1,
                 "val_loss": epoch_result["val_loss"], "run_config": run_config,
             }
-            if sparse_lidar_validation:
+            if args.sparse_lidar_validation:
                 best_checkpoint["val_depth_mae_m"] = best_val
                 best_checkpoint["best_val_depth_mae_m"] = best_val
             torch.save(best_checkpoint, args.output / "best_model.pt")
@@ -746,7 +752,7 @@ def main(
             "scaler": scaler.state_dict(), "epoch": epoch + 1,
             "best_val": best_val, "history": history, "run_config": run_config,
         }
-        if sparse_lidar_validation:
+        if args.sparse_lidar_validation:
             checkpoint["best_val_depth_mae_m"] = best_val
         torch.save(checkpoint, args.output / "latest.pt")
         (args.output / "history.json").write_text(

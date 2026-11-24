@@ -43,7 +43,7 @@ DEFAULT_CALIBRATION = ROOT / "demo_data" / "rgb_nir_stereo_calibration.json"
 DEFAULT_OUTPUT = ROOT / "finetune_rgb_nir_dolp_pim_pseudo_disp"
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rgb-dir", type=Path, default=DEFAULT_DATA_ROOT / "RGBS0")
     parser.add_argument("--nir-dir", type=Path, default=DEFAULT_DATA_ROOT / "NIRS0")
@@ -77,7 +77,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-max-depth", type=float, default=200.0)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--check-data-only", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--train-pim-only", action="store_true", help="Freeze FFS and train only the fusion modules")
+    args = parser.parse_args(argv)
     if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0.0:
         parser.error("epochs and batch-size must be >= 1; lr must be positive")
     if not 0.0 < args.val_fraction < 1.0:
@@ -193,8 +194,9 @@ def save_manifest(
             stream.write(f"{key}\t" + "\t".join(str(path.resolve()) for path in paths) + "\n")
 
 
-def main(*, train_pim_only: bool = False) -> None:
+def main(*, train_pim_only: bool | None = None) -> None:
     args = parse_args()
+    train_pim_only = args.train_pim_only if train_pim_only is None else train_pim_only
     seed_everything(args.seed)
     metadata = read_pseudo_metadata(args.pseudo_root)
     metadata_alpha = float(metadata["alpha"])

@@ -21,7 +21,7 @@ ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(ROOT))
 
 from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
-from core.rgb_nir_separate_features import separate_rgb_nir_features  # noqa: E402
+from core.rgb_nir_separate_features import SeparateRGBNIRFeatures, separate_rgb_nir_features  # noqa: E402
 from core.polar_pim_ffs import FastFoundationStereoPolarPIM  # noqa: E402
 from core.polar_inputs import read_polar_png  # noqa: E402
 from core.pim_ffs_multiscale import (  # noqa: E402
@@ -118,6 +118,9 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
     info = {
         "is_pim": is_pim,
         "separate_rgb_nir": any(key.startswith("feature.rgb_feature.") for key in state_dict),
+        "separate_pim_rgb_nir": any(
+            key.startswith("base_model.feature.primary_feature.rgb_feature.") for key in state_dict
+        ),
         "is_unit_range_pim": "base_model.feature.dolp_unit_range" in state_dict,
         "is_polar_pim": "base_model.feature.polar_two_channel" in state_dict,
         "is_multiscale_pim": is_multiscale_pim,
@@ -151,6 +154,9 @@ def load_model(info: dict, checkpoint_path: Path, base_model_path: Path, device:
         model = FastFoundationStereoPIMMultiScale(model)
     elif info["is_pim"]:
         model = FastFoundationStereoPIM(model)
+    if info.get("separate_pim_rgb_nir", False):
+        adapter = model.base_model.feature
+        adapter.primary_feature = SeparateRGBNIRFeatures(adapter.primary_feature)
     model.load_state_dict(checkpoint["model"], strict=True)
     del checkpoint
     model.args.valid_iters = info["valid_iters"]

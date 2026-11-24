@@ -1,6 +1,6 @@
 # Full-frame RGB/NIR fine-tuning with independent encoders
 
-Entry point: `scripts/finetune_rgb_nir_pseudo_disp_separate_encoders.py`.
+Entry point: `scripts/finetune_rgb_nir_pseudo_disp.py --separate-encoders`.
 This experiment uses the RGB/NIR intensity-only pseudo-disparity baseline.
 DoLP, AoLP and PIM are not inputs to this variant. No random crop, brightness
 augmentation, flipping or resizing is applied. Both training and validation
@@ -33,7 +33,7 @@ are retained and fine-tuned. No second copy of the stereo network is created.
 Run from the repository root:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pseudo_disp_separate_encoders.py \
+CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pseudo_disp.py --separate-encoders \
   --rgb-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0" \
   --nir-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0" \
   --pseudo-root "/media/ddc/新加卷/hys/qmy/depth/bevneed/FFS_pseudo_gt" \

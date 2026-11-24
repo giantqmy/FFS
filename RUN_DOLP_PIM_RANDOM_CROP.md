@@ -1,6 +1,6 @@
 # Controlled random cropping for DoLP-PIM
 
-Entry point: `scripts/finetune_rgb_nir_pseudo_disp_pim_dolp_multiscale_identity.py`.
+Entry point: `scripts/finetune_rgb_nir_pseudo_disp_pim_dolp.py --architecture multiscale-identity`.
 The model retains grayscale DoLP replicated to three channels, original ImageNet
 normalization, PIM fusion at x4/x8/x16/x32, internal cat+Conv and zero-initialized
 outer residual gates. Cropping is an optional training augmentation only.
@@ -58,7 +58,7 @@ well, but cropping is disabled unless explicitly requested. No inference-script
 change is needed for this augmentation.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pseudo_disp_pim_dolp_multiscale_identity.py \
+CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pseudo_disp_pim_dolp.py --architecture multiscale-identity \
   --rgb-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0" \
   --nir-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0" \
   --rgb-dolp-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0_dolp" \
@@ -83,3 +83,44 @@ Logs report each printed batch's `input_hw`. `history.json` records
 `train_cropped_batches` when crop mode is enabled. `run_config.json` and the
 checkpoints store the augmentation settings. Start a separate output directory
 for the crop experiment to compare with the full-frame run.
+
+## Independent RGB/NIR encoders with PIM at all four scales
+
+Run `scripts/finetune_rgb_nir_pim_all_separate_encoders_crop.py` for full
+fine-tuning with independent RGB and NIR intensity encoders. The entry point
+defaults to four-scale identity-initialized outer-residual PIM and synchronized
+384x512 random crops with probability 1.0. It uses five epochs, batch size 1,
+learning rate 1e-5 and weight decay 1e-5. Crop size, probability and the other
+training settings accept command-line overrides.
+
+Both intensity encoders start from the same pretrained FFS feature weights,
+and each owns separate parameters and normalization statistics. The RGB-DoLP
+and NIR-DoLP encoders also retain their independent weights. All four encoders,
+left/right PIM fusion modules, residual gates and the stereo network receive
+full fine-tuning. At each scale the outer residual computes
+`F_out = F_intensity + gate * (F_fused - F_intensity)`, with gates initialized
+to zero. Grayscale DoLP uses the existing three-channel ImageNet normalization.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pim_all_separate_encoders_crop.py \
+  --rgb-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0" \
+  --nir-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0" \
+  --rgb-dolp-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0_dolp" \
+  --nir-dolp-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0_dolp" \
+  --pseudo-root "/media/ddc/新加卷/hys/qmy/depth/bevneed/FFS_pseudo_gt" \
+  --sparse-gt-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/raw_left_sparse_depth_u16" \
+  --baseline-run "./finetune_infinidepth_mask_v1_epoch10" \
+  --output "./finetune_pim_all_separate_encoders_crop384x512" \
+  --epochs 5 --batch-size 1 --workers 4 --lr 1e-5 \
+  --crop-size 384 512 --crop-prob 1.0 --gpu 0
+```
+
+The equivalent shared-trainer options are
+`--architecture multiscale-identity --separate-encoders --random-crop --crop-size 384 512`.
+Append `--check-data-only` to inspect aligned training crops and full-frame
+LiDAR validation before starting a run. Training uses pseudo disparity labels
+and validates on full rectified frames. `best_model.pt`, `latest.pt` and
+`model_best_serialize.pth` include both independent intensity encoders.
+The single-model and multi-model pseudo-validation scripts recognize these
+checkpoint weights automatically. Resume with the same entry point and
+`--resume PATH_TO_LATEST_PT --epochs TOTAL_EPOCHS`.

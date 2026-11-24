@@ -1,12 +1,9 @@
-"""Fine-tune FFS using IBP-generated sparse depth labels (uint16 metres * 256)."""
+"""Compatibility entry point. Prefer finetune_rgb_nir_depth.py."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
-
-from finetune_rgb_nir_depth import main
-
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULTS = [
@@ -16,11 +13,10 @@ DEFAULTS = [
     "--calibration-file", str(ROOT / "demo_data/rgb_nir_stereo_calibration.json"),
     "--model", str(ROOT / "weights/23-36-37/model_best_bp2_serialize.pth"),
     "--output", str(ROOT / "finetune_rgb_nir_ibp_depth"),
-    "--sparse-depth",
-    "--depth-suffix", "_depth_gt_sparse_u16.png",
+    "--sparse-depth", "--depth-suffix", "_depth_gt_sparse_u16.png",
 ]
 
-
 if __name__ == "__main__":
+    from finetune_rgb_nir_depth import main
     sys.argv = [sys.argv[0], *DEFAULTS, *sys.argv[1:]]
     main()

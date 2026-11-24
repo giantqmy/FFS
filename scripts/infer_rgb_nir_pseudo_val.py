@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.utils.utils import InputPadder  # noqa: E402
 from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
-from core.rgb_nir_separate_features import separate_rgb_nir_features  # noqa: E402
+from core.rgb_nir_separate_features import SeparateRGBNIRFeatures, separate_rgb_nir_features  # noqa: E402
 from core.polar_pim_ffs import FastFoundationStereoPolarPIM  # noqa: E402
 from core.polar_inputs import read_polar_png, rectify_polar_inputs  # noqa: E402
 from core.pim_ffs_multiscale import (  # noqa: E402
@@ -144,6 +144,9 @@ def load_model_and_settings(args: argparse.Namespace, device: torch.device):
         model = FastFoundationStereoPIMMultiScale(model)
     elif is_pim:
         model = FastFoundationStereoPIM(model)
+    if any(name.startswith("base_model.feature.primary_feature.rgb_feature.") for name in state_dict):
+        adapter = model.base_model.feature
+        adapter.primary_feature = SeparateRGBNIRFeatures(adapter.primary_feature)
     model.load_state_dict(checkpoint["model"], strict=True)
     model.args.valid_iters = valid_iters
     model.args.max_disp = max_disp

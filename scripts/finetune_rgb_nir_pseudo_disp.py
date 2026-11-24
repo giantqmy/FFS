@@ -80,6 +80,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--check-data-only", action="store_true")
+    parser.add_argument("--separate-encoders", action="store_true", help="Use independent RGB and NIR intensity encoders")
     args = parser.parse_args()
 
     if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0.0:
@@ -446,6 +447,10 @@ def sparse_depth_metrics(
 
 def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_encoder") -> None:
     args = parse_args()
+    if args.separate_encoders:
+        from core.rgb_nir_separate_features import separate_rgb_nir_features
+        model_transform = separate_rgb_nir_features
+        architecture_name = "FFS_independent_RGB_and_NIR_intensity_encoders_no_augmentation"
     seed_everything(args.seed)
     metadata = read_pseudo_metadata(args.pseudo_root)
     metadata_alpha = float(metadata["alpha"])

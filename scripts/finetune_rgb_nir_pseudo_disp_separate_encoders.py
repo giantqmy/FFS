@@ -1,15 +1,16 @@
-"""Full-frame RGB/NIR fine-tuning with independent intensity feature encoders."""
+"""Compatibility entry point. Prefer finetune_rgb_nir_pseudo_disp.py."""
 
 from __future__ import annotations
 
-import finetune_rgb_nir_pseudo_disp as trainer
-from core.rgb_nir_separate_features import separate_rgb_nir_features
+import sys
+from pathlib import Path
 
-
+ROOT = Path(__file__).resolve().parent.parent
 if __name__ == "__main__":
-    trainer.DEFAULT_OUTPUT = trainer.ROOT / "finetune_rgb_nir_separate_encoders_epoch5"
-    trainer.DEFAULT_EPOCHS = 5
-    trainer.main(
-        model_transform=separate_rgb_nir_features,
-        architecture_name="FFS_independent_RGB_and_NIR_intensity_encoders_no_augmentation",
-    )
+    from finetune_rgb_nir_pseudo_disp import main
+    sys.argv = [
+        sys.argv[0], "--separate-encoders",
+        "--output", str(ROOT / "finetune_rgb_nir_separate_encoders_epoch5"),
+        "--epochs", "5", *sys.argv[1:],
+    ]
+    main()

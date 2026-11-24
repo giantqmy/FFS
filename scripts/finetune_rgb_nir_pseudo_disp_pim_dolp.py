@@ -22,6 +22,14 @@ ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(ROOT))
 
 from core.pim_ffs import FastFoundationStereoPIM
+from core.pim_ffs_multiscale import (
+    FastFoundationStereoPIMMultiScale,
+    FastFoundationStereoPIMMultiScaleIdentity,
+    FastFoundationStereoPIMMultiScaleIdentityUnitRange,
+)
+from core.polar_pim_ffs import FastFoundationStereoPolarPIM
+from core.rgb_nir_separate_features import SeparateRGBNIRFeatures
+from rgb_nir_polar_dataset import RGBNIRPolarPseudoDataset, save_polar_manifest
 from stereo_crop_augmentation import RandomStereoCrop
 from finetune_rgb_nir_depth import seed_everything, sequence_loss, to_yamlable
 from finetune_rgb_nir_dolp_pim_pseudo_disp import RGBNIRDoLPPseudoDataset, save_manifest
@@ -66,7 +74,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Intensity run directory containing train.txt and val.txt; reuse their keys",
     )
     parser.add_argument(
-        "--output", type=Path, default=DEFAULT_OUTPUT,
+        "--output", type=Path,
     )
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=1)
@@ -85,6 +93,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--check-data-only", action="store_true")
     parser.add_argument(
+        "--architecture",
+        choices=("single-scale", "multiscale", "multiscale-identity", "multiscale-unit-range", "polar"),
+        default="single-scale",
+    )
+    parser.add_argument(
+        "--separate-encoders", action="store_true",
+        help="Use independent RGB/NIR intensity encoders alongside the two DoLP encoders",
+    )
+    parser.add_argument(
         "--random-crop", action="store_true",
         help="Enable synchronized random cropping during training only",
     )
@@ -98,6 +115,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--crop-max-attempts", type=int, default=10)
     args = parser.parse_args(argv)
+    if args.output is None:
+        args.output = {
+            "single-scale": DEFAULT_OUTPUT,
+            "multiscale": ROOT / "finetune_rgb_nir_pim_dolp_multiscale",
+            "multiscale-identity": ROOT / "finetune_rgb_nir_pim_dolp_multiscale_identity",
+            "multiscale-unit-range": ROOT / "finetune_pim_dolp_multiscale_identity_unit_range",
+            "polar": ROOT / "finetune_pim_polar_multiscale_identity",
+        }[args.architecture]
+        if args.separate_encoders:
+            args.output = args.output.with_name(args.output.name + "_separate_encoders")
     if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0:
         parser.error("epochs and batch-size must be >= 1; lr must be positive")
     if args.workers < 0 or args.valid_iters < 1:
@@ -268,6 +295,7 @@ def run_phase(model, loader, optimizer, scaler, device, args, calibration, epoch
 
 def main(
     *,
+    argv: list[str] | None = None,
     model_class=FastFoundationStereoPIM,
     architecture_name: str = (
         "FFS_shared_S0_encoder_plus_independent_DoLP_encoders_wavelet_PIM_x4"
@@ -282,7 +310,35 @@ def main(
     auxiliary_input: str = "grayscale PNG decoded to uint8 and repeated to 3 channels for FFS stem",
     auxiliary_label: str = "DoLP",
 ) -> None:
-    args = parse_args()
+    args = parse_args(argv)
+    if args.architecture != "single-scale":
+        model_class = {
+            "multiscale": FastFoundationStereoPIMMultiScale,
+            "multiscale-identity": FastFoundationStereoPIMMultiScaleIdentity,
+            "multiscale-unit-range": FastFoundationStereoPIMMultiScaleIdentityUnitRange,
+            "polar": FastFoundationStereoPolarPIM,
+        }[args.architecture]
+        architecture_name = f"FFS_{args.architecture}_PIM"
+        fusion_description = (
+            "four-scale WaveletPIM at x4/x8/x16/x32; "
+            "independent left/right fusion modules"
+        )
+        if args.architecture in ("multiscale-identity", "multiscale-unit-range", "polar"):
+            fusion_description += (
+                "; F_out = F_intensity + gate * (F_fused - F_intensity); "
+                "zero-initialized outer residual gates"
+            )
+        if args.architecture == "multiscale-unit-range":
+            dolp_normalization = "DoLP / 255; three identical channels in [0,1]"
+        if args.architecture == "polar":
+            dataset_class = RGBNIRPolarPseudoDataset
+            dataset_extra_args = ("rgb_aolp_dir", "nir_aolp_dir")
+            manifest_writer = save_polar_manifest
+            auxiliary_label = "DoLP_AoLP"
+            dolp_normalization = "DoLP=PNG/255; AoLP=2*PNG/255-1"
+            auxiliary_input = "two channels [DoLP in 0..1, shifted linear AoLP in -1..1]"
+    if args.separate_encoders:
+        architecture_name += "_independent_RGB_NIR_intensity_encoders"
     for name in dataset_extra_args:
         if getattr(args, name) is None:
             raise ValueError(f"--{name.replace('_', '-')} is required for this trainer")
@@ -344,6 +400,9 @@ def main(
     device = torch.device(f"cuda:{args.gpu}")
     base_model = torch.load(args.model, map_location="cpu", weights_only=False)
     model = model_class(base_model)
+    if args.separate_encoders:
+        adapter = model.base_model.feature
+        adapter.primary_feature = SeparateRGBNIRFeatures(adapter.primary_feature)
     model.args.valid_iters = args.valid_iters
     model.args.max_disp = args.max_disp
     model.requires_grad_(True)
@@ -374,6 +433,7 @@ def main(
     run_config = to_yamlable({
         **vars(args),
         "architecture": architecture_name,
+        "intensity_encoders": "independent RGB/NIR weights" if args.separate_encoders else "shared RGB/NIR weights",
         "fusion": fusion_description,
         "dolp_input": auxiliary_input,
         "dolp_normalization": dolp_normalization,
