@@ -18,7 +18,7 @@ import imageio.v2 as imageio
 import numpy as np
 import torch
 import yaml
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Dataset, Subset, default_collate
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -26,6 +26,7 @@ ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(ROOT))
 
 from finetune_rgb_nir_depth import seed_everything, sequence_loss, to_yamlable  # noqa: E402
+from stereo_crop_augmentation import RandomStereoCrop  # noqa: E402
 
 
 DEFAULT_DATA_ROOT = Path("/media/ddc/新加卷/hys/qmy/depth/data")
@@ -35,7 +36,7 @@ DEFAULT_OUTPUT = ROOT / "finetune_rgb_nir_pseudo_disp"
 DEFAULT_EPOCHS = 20
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rgb-dir", type=Path, default=DEFAULT_DATA_ROOT / "RGBS0")
     parser.add_argument("--nir-dir", type=Path, default=DEFAULT_DATA_ROOT / "NIRS0")
@@ -81,7 +82,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--check-data-only", action="store_true")
     parser.add_argument("--separate-encoders", action="store_true", help="Use independent RGB and NIR intensity encoders")
-    args = parser.parse_args()
+    parser.add_argument("--random-crop", action="store_true", help="Use synchronized random stereo crops during training")
+    parser.add_argument("--crop-size", type=int, nargs=2, metavar=("HEIGHT", "WIDTH"))
+    parser.add_argument("--crop-prob", type=float, default=1.0)
+    parser.add_argument("--crop-max-attempts", type=int, default=10)
+    args = parser.parse_args(argv)
 
     if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0.0:
         parser.error("epochs and batch-size must be >= 1; lr must be positive")
@@ -97,6 +102,15 @@ def parse_args() -> argparse.Namespace:
         parser.error("--val-fraction must be between 0 and 1")
     if args.limit is not None and args.limit < 2:
         parser.error("--limit must be at least 2")
+    if args.random_crop:
+        if args.crop_size is None:
+            parser.error("--random-crop requires --crop-size HEIGHT WIDTH")
+        try:
+            RandomStereoCrop(tuple(args.crop_size), args.crop_prob, args.crop_max_attempts)
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.crop_size is not None or args.crop_prob != 1.0 or args.crop_max_attempts != 10:
+        parser.error("Crop settings require --random-crop")
     if args.baseline_run is not None:
         if args.limit is not None:
             parser.error("--baseline-run cannot be combined with --limit")
@@ -445,12 +459,19 @@ def sparse_depth_metrics(
     }
 
 
-def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_encoder") -> None:
-    args = parse_args()
+def main(
+    *,
+    argv: list[str] | None = None,
+    model_transform=None,
+    architecture_name: str = "FFS_shared_RGB_NIR_encoder",
+) -> None:
+    args = parse_args(argv)
     if args.separate_encoders:
         from core.rgb_nir_separate_features import separate_rgb_nir_features
         model_transform = separate_rgb_nir_features
-        architecture_name = "FFS_independent_RGB_and_NIR_intensity_encoders_no_augmentation"
+        architecture_name = "FFS_independent_RGB_and_NIR_intensity_encoders"
+        if args.random_crop:
+            architecture_name += "_synchronized_random_crop"
     seed_everything(args.seed)
     metadata = read_pseudo_metadata(args.pseudo_root)
     metadata_alpha = float(metadata["alpha"])
@@ -487,6 +508,19 @@ def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_e
     if valid_count == 0:
         raise RuntimeError(f"First training sample has no valid labels: {sample['key']}")
     valid_disp = sample["disp"][sample["valid"]]
+    if args.random_crop:
+        crop = RandomStereoCrop(tuple(args.crop_size), args.crop_prob, args.crop_max_attempts)
+        crop.validate_size(*calibration["size"][::-1])
+        if args.crop_prob > 0.0:
+            cropped_sample = crop(
+                default_collate([sample]), random.Random(args.seed + 1000003),
+            )
+            print(
+                f"Crop check: train={tuple(cropped_sample['left'].shape[-2:])}, "
+                f"valid_pixels={int(cropped_sample['valid'].sum())}, "
+                f"validation_full_frame={tuple(dataset[val_indices[0]]['left'].shape[-2:])}",
+                flush=True,
+            )
     val_sample = dataset[val_indices[0]]
     sparse_gt_count = int(
         (
@@ -604,8 +638,16 @@ def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_e
         ),
         "best_model_selection": "minimum validation sparse-LiDAR depth MAE",
         "architecture": architecture_name,
+        "intensity_encoders": "independent RGB/NIR weights" if args.separate_encoders else "shared RGB/NIR weights",
         "input_normalization": "original FFS ImageNet normalization for both RGB and NIR",
-        "training_augmentation": "none; full rectified frames without random cropping",
+        "training_augmentation": {
+            "random_crop": args.random_crop,
+            "size_hw": args.crop_size,
+            "batch_probability": args.crop_prob if args.random_crop else 0.0,
+            "max_attempts": args.crop_max_attempts,
+            "disparity": "no rescaling; mask right correspondences outside crop",
+            "validation": "full rectified frames without random cropping",
+        },
     }
     (args.output / "run_config.json").write_text(
         json.dumps(to_yamlable(run_config), indent=2, ensure_ascii=False), encoding="utf-8"
@@ -617,6 +659,11 @@ def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_e
         epoch_result = {"epoch": epoch + 1}
         for phase, loader in (("train", train_loader), ("val", val_loader)):
             model.train(phase == "train")
+            crop = RandomStereoCrop(
+                tuple(args.crop_size), args.crop_prob, args.crop_max_attempts,
+            ) if phase == "train" and args.random_crop else None
+            crop_rng = random.Random(args.seed + (epoch + 1) * 1000003)
+            cropped_batches = 0
             loss_sum = 0.0
             batches = 0
             disparity_totals = {"count": 0, "abs_sum": 0.0, "bad1": 0, "bad3": 0}
@@ -633,6 +680,9 @@ def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_e
             context = torch.enable_grad() if phase == "train" else torch.no_grad()
             with context:
                 for step, batch in enumerate(loader, start=1):
+                    if crop is not None:
+                        batch = crop(batch, crop_rng)
+                        cropped_batches += int("crop_origin_xy" in batch)
                     left = batch["left"].to(device, non_blocking=True)
                     right = batch["right"].to(device, non_blocking=True)
                     gt_disp = batch["disp"].to(device, non_blocking=True)
@@ -684,12 +734,15 @@ def main(*, model_transform=None, architecture_name: str = "FFS_shared_RGB_NIR_e
                             f"epoch {epoch + 1}/{args.epochs} {phase} {step}/{len(loader)} "
                             f"loss={details['loss']:.6f} "
                             f"init_disp={details['loss_init_disp']:.6f} "
-                            f"iter_disp={details['loss_disp']:.6f}",
+                            f"iter_disp={details['loss_disp']:.6f} "
+                            f"input_hw={tuple(batch['left'].shape[-2:])}",
                             flush=True,
                         )
 
             epoch_result[f"{phase}_loss"] = loss_sum / max(batches, 1)
             if phase == "train":
+                if crop is not None:
+                    epoch_result["train_cropped_batches"] = cropped_batches
                 count = disparity_totals["count"]
                 epoch_result["train_disp_mae_px"] = (
                     disparity_totals["abs_sum"] / count if count else None

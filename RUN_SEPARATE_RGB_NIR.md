@@ -1,10 +1,11 @@
 # Full-frame RGB/NIR fine-tuning with independent encoders
 
-Entry point: `scripts/finetune_rgb_nir_pseudo_disp.py --separate-encoders`.
+The full-frame entry point is `scripts/finetune_rgb_nir_pseudo_disp.py --separate-encoders`.
+For synchronized random cropping use `scripts/finetune_rgb_nir_separate_encoders_crop.py`.
 This experiment uses the RGB/NIR intensity-only pseudo-disparity baseline.
-DoLP, AoLP and PIM are not inputs to this variant. No random crop, brightness
-augmentation, flipping or resizing is applied. Both training and validation
-use full rectified image frames.
+DoLP, AoLP and PIM are not inputs to this variant. The dedicated crop entry
+uses synchronized 384x512 random crops during training and full rectified frames
+for validation. It does not apply brightness jitter, flipping or resizing.
 
 ## Encoder change
 
@@ -33,7 +34,7 @@ are retained and fine-tuned. No second copy of the stereo network is created.
 Run from the repository root:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pseudo_disp.py --separate-encoders \
+CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_separate_encoders_crop.py \
   --rgb-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0" \
   --nir-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0" \
   --pseudo-root "/media/ddc/新加卷/hys/qmy/depth/bevneed/FFS_pseudo_gt" \
@@ -41,10 +42,11 @@ CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_pseudo_disp.py --separate
   --model "./weights/23-36-37/model_best_bp2_serialize.pth" \
   --calibration-file "./demo_data/rgb_nir_stereo_calibration.json" \
   --baseline-run "./finetune_infinidepth_mask_v1_epoch10" \
-  --output "./finetune_rgb_nir_separate_encoders_epoch5" \
-  --epochs 5 --batch-size 1 --workers 4 --lr 1e-5 \
+  --output "./finetune_rgb_nir_separate_encoders_crop384x512_20" \
+  --epochs 20 --batch-size 1 --workers 4 --lr 1e-5 \
   --weight-decay 1e-5 --valid-iters 22 --max-disp 192 \
-  --eval-min-depth 0.1 --eval-max-depth 200 --seed 17 --gpu 0
+  --eval-min-depth 0.1 --eval-max-depth 200 --seed 17 --gpu 0 \
+  --crop-size 384 512 --crop-prob 1.0 --crop-max-attempts 10
 ```
 
 `--baseline-run` reuses both training and validation keys in their saved order,
@@ -60,7 +62,7 @@ loss, LR mask, mixed precision setting and gradient clipping remain unchanged.
 Sparse LiDAR is used for validation only; minimum validation depth MAE selects
 `best_model.pt`. Model outputs also include `latest.pt` for resume and the
 serialized best model. `run_config.json` records the separate-encoder model and
-absence of augmentation.
+random crop settings. The full-frame trainer remains available without crop options.
 
 Append `--check-data-only` to check images, label geometry, baseline split and
 first validation sparse GT without loading a model or starting training.
@@ -74,7 +76,9 @@ Synchronize these files to the server repository:
 
 - New `core/rgb_nir_separate_features.py`
 - New `scripts/finetune_rgb_nir_pseudo_disp_separate_encoders.py`
+- New `scripts/finetune_rgb_nir_separate_encoders_crop.py`
 - Updated `scripts/finetune_rgb_nir_pseudo_disp.py`
+- Updated `scripts/stereo_crop_augmentation.py`
 - Updated `scripts/infer_rgb_nir_multi_model_val.py`
 - Updated `scripts/infer_rgb_nir_pseudo_val.py`
 

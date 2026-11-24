@@ -38,9 +38,9 @@ class RandomStereoCrop:
             if isinstance(value, torch.Tensor) and value.ndim == 4
             and value.shape[0] == batch_size and value.shape[-2:] == (height, width)
         ]
-        required = {"left", "right", "left_dolp", "right_dolp", "disp", "valid"}
+        required = {"left", "right", "disp", "valid"}
         if not required.issubset(spatial_names):
-            raise ValueError("Stereo images, auxiliary features, disparity and mask must be aligned")
+            raise ValueError("Stereo images, disparity and mask must be spatially aligned")
         crops = {name: [] for name in spatial_names}
         origins = []
         local_x = torch.arange(crop_width, device=batch["disp"].device).view(1, 1, -1)
