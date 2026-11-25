@@ -100,7 +100,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--separate-encoders", action="store_true",
-        help="Use independent RGB/NIR intensity encoders alongside the two DoLP encoders",
+        help="Use independent RGB/NIR intensity encoders (also supported by dual-cost)",
     )
     parser.add_argument(
         "--random-crop", action="store_true",
@@ -116,8 +116,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--crop-max-attempts", type=int, default=10)
     args = parser.parse_args(argv)
-    if args.architecture == "dual-cost" and args.separate_encoders:
-        parser.error("--architecture dual-cost uses shared RGB/NIR and shared polarization encoders")
     if args.architecture in ("polar", "dual-cost") and (
         args.rgb_aolp_dir is None or args.nir_aolp_dir is None
     ):
@@ -350,7 +348,7 @@ def main(
             dolp_normalization = "DoLP=PNG/255; AoLP=2*PNG/255-1"
             auxiliary_input = "two channels [DoLP in 0..1, shifted linear AoLP in -1..1]"
         if args.architecture == "dual-cost":
-            architecture_name = "FFS_separate_intensity_polar_cost_volumes_shared_stereo_encoders"
+            architecture_name = "FFS_separate_intensity_polar_cost_volumes"
             fusion_description = (
                 "independent intensity and polarization GWC+concat volumes and FFS aggregation; "
                 "concatenate separately sampled geometry evidence at each GRU update"
@@ -419,8 +417,11 @@ def main(
     base_model = torch.load(args.model, map_location="cpu", weights_only=False)
     model = model_class(base_model)
     if args.separate_encoders:
-        adapter = model.base_model.feature
-        adapter.primary_feature = SeparateRGBNIRFeatures(adapter.primary_feature)
+        if args.architecture == "dual-cost":
+            model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)
+        else:
+            adapter = model.base_model.feature
+            adapter.primary_feature = SeparateRGBNIRFeatures(adapter.primary_feature)
     model.args.valid_iters = args.valid_iters
     model.args.max_disp = args.max_disp
     model.requires_grad_(True)
@@ -458,7 +459,7 @@ def main(
         "fine_tuning": "full model including all intensity/polarization encoder and matching parameters",
         **({
             "polarization_encoders": "shared left/right weights, independent from intensity encoder",
-            "context_source": "left intensity features from shared RGB/NIR encoder",
+            "context_source": "left intensity features from RGB/NIR intensity encoder(s)",
             "initial_disparity_source": "intensity cost volume",
             "motion_initialization": "pretrained intensity columns and zero polarization columns",
             "cost_volumes": "two independent GWC+concatenation volumes with separate 3D aggregation",

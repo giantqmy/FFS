@@ -136,6 +136,8 @@ def load_model_and_settings(args: argparse.Namespace, device: torch.device):
     model = torch.load(args.base_model, map_location="cpu", weights_only=False)
     if is_dual_cost:
         model = FastFoundationStereoDualCost(model)
+        if any(name.startswith("base_model.feature.rgb_feature.") for name in state_dict):
+            model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)
     elif any(name.startswith("feature.rgb_feature.") for name in state_dict):
         model = separate_rgb_nir_features(model)
     elif "base_model.feature.polar_two_channel" in state_dict:

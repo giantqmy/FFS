@@ -9,7 +9,7 @@ use by the recurrent update block in `core/update.py`.
 
 | Component | Inputs | Weight sharing |
 | --- | --- | --- |
-| Intensity feature encoder | Left RGB and right NIR | Shared between cameras |
+| Intensity feature encoder | Left RGB and right NIR | Shared by default; optional independent RGB/NIR weights |
 | Polarization feature encoder | Left and right `[DoLP, AoLP]` | Shared between cameras, independent of intensity |
 | Intensity cost branch | Left/right intensity features | Original FFS projection and 3D aggregation |
 | Polarization cost branch | Left/right polarization features | Separate projection and 3D aggregation |
@@ -51,8 +51,7 @@ tensors, disparity and the valid mask, excluding matches outside the right
 crop. Validation uses full rectified frames and sparse LiDAR depth MAE for
 best-model selection. Default training settings are 5 epochs, batch size 1,
 learning rate 1e-5 and weight decay 1e-5. Optional `--feature-lr` applies to both
-shared feature encoders. Projection, aggregation and recurrent parameters use
-`--lr`.
+feature encoders. Projection, aggregation and recurrent parameters use `--lr`.
 
 Run from the repository root after updating the paths as needed.
 
@@ -79,6 +78,32 @@ CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_dual_cost_polar.py \
 Append `--check-data-only` to validate matching files, rectification geometry,
 the saved baseline split and synchronized crops. The shared trainer also accepts
 `--architecture dual-cost`, with full-frame training as its default.
+
+To compare dual-cost matching while giving RGB and NIR independent intensity
+encoders, use `scripts/finetune_rgb_nir_dual_cost_polar_separate_encoders_crop.py`.
+It keeps the polarization encoder shared between left and right views. For a
+20-epoch run, use the same paths above and change the entry point/output/epoch
+arguments as follows:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/finetune_rgb_nir_dual_cost_polar_separate_encoders_crop.py \
+  --rgb-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0" \
+  --nir-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0" \
+  --rgb-dolp-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0_dolp" \
+  --nir-dolp-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0_dolp" \
+  --rgb-aolp-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0_aolp" \
+  --nir-aolp-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0_aolp" \
+  --pseudo-root "/media/ddc/新加卷/hys/qmy/depth/bevneed/FFS_pseudo_gt" \
+  --sparse-gt-dir "/media/ddc/新加卷/hys/qmy/depth/bevneed/raw_left_sparse_depth_u16" \
+  --model "./weights/23-36-37/model_best_bp2_serialize.pth" \
+  --calibration-file "./demo_data/rgb_nir_stereo_calibration.json" \
+  --baseline-run "./finetune_infinidepth_mask_v1_epoch10" \
+  --output "./finetune_rgb_nir_dual_cost_polar_separate_encoders_crop384x512_20" \
+  --epochs 20 --batch-size 1 --workers 4 --lr 1e-5 \
+  --weight-decay 1e-5 --valid-iters 22 --max-disp 192 \
+  --eval-min-depth 0.1 --eval-max-depth 200 --seed 17 --gpu 0 \
+  --crop-size 384 512 --crop-prob 1.0 --crop-max-attempts 10
+```
 
 Resume this architecture's checkpoint with the same entry point and
 `--resume ./finetune_rgb_nir_dual_cost_polar_crop384x512/latest.pt --epochs 10`.

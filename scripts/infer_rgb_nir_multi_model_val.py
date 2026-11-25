@@ -129,7 +129,11 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
         "is_pim": is_pim,
         "is_dual_cost": is_dual_cost,
         "model_type": "dual-cost" if is_dual_cost else ("PIM" if is_pim else "intensity-only"),
-        "separate_rgb_nir": any(key.startswith("feature.rgb_feature.") for key in state_dict),
+        "separate_rgb_nir": any(
+            key.startswith("feature.rgb_feature.")
+            or key.startswith("base_model.feature.rgb_feature.")
+            for key in state_dict
+        ),
         "separate_pim_rgb_nir": any(
             key.startswith("base_model.feature.primary_feature.rgb_feature.") for key in state_dict
         ),
@@ -156,6 +160,8 @@ def load_model(info: dict, checkpoint_path: Path, base_model_path: Path, device:
     model = torch.load(base_model_path, map_location="cpu", weights_only=False)
     if info.get("is_dual_cost", False):
         model = FastFoundationStereoDualCost(model)
+        if info["separate_rgb_nir"]:
+            model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)
     elif info["separate_rgb_nir"]:
         model = separate_rgb_nir_features(model)
     elif info["is_polar_pim"]:
