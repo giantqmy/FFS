@@ -150,6 +150,16 @@ CUDA_VISIBLE_DEVICES=0 python scripts/infer_rgb_nir_multi_model_val.py \
   --output-dir "./polar_val" --gpu 0
 ```
 
+The evaluator reports pseudo-disparity EPE in pixels and the standard D1
+outlier rate, where a pixel is an outlier when its disparity error exceeds
+3 pixels and 5% of the ground-truth disparity. It also reports the existing
+`bad1` and `bad3` rates and sparse-LiDAR depth metrics. If comparing a DoLP
+model with an eight-field manifest to a DoLP+AoLP model with a ten-field
+manifest, the evaluator can read the shared manifest for the DoLP model and
+fall back to the polar checkpoint's sibling `val.txt`. Alternatively, pass
+`--val-manifest-for MODEL_NAME PATH` once per model. All manifests must contain
+the same sample keys and RGB/NIR, disparity, mask and LiDAR paths.
+
 Since the polarization stem changes from three duplicated DoLP channels to two
 different channels, this comparison includes that stem adaptation as well as
 adding AoLP. It is not a strictly normalization-only ablation. No accuracy gain

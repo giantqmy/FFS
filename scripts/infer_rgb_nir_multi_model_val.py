@@ -1,4 +1,4 @@
-"""Compare multiple intensity-only and DoLP-PIM FFS checkpoints on one validation split."""
+"""Compare FFS checkpoints with pseudo-disparity and sparse-LiDAR metrics."""
 
 from __future__ import annotations
 
@@ -59,7 +59,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--val-manifest", type=Path,
-        help="Validation val.txt; default: val.txt beside the first checkpoint",
+        help="Shared validation val.txt; otherwise each checkpoint's val.txt is used",
+    )
+    parser.add_argument(
+        "--val-manifest-for", nargs=2, action="append",
+        metavar=("NAME", "PATH"),
+        help="Validation manifest for one named --net; repeat to assign manifests per model",
     )
     parser.add_argument(
         "--base-model", type=Path,
@@ -93,6 +98,9 @@ def parse_args() -> argparse.Namespace:
     names = [name for name, _ in args.net]
     if len(set(names)) != len(names):
         parser.error("Every --net NAME must be unique")
+    manifest_names = [name for name, _ in (args.val_manifest_for or [])]
+    if len(set(manifest_names)) != len(manifest_names):
+        parser.error("Use --val-manifest-for at most once per model name")
     return args
 
 
@@ -188,14 +196,27 @@ def read_target(sample: dict, max_disp: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def metric_record(prediction: np.ndarray, target: np.ndarray, valid: np.ndarray) -> dict:
-    metrics = disparity_metrics(prediction, target, valid & np.isfinite(prediction))
+    evaluation_mask = valid & np.isfinite(prediction)
+    metrics = disparity_metrics(prediction, target, evaluation_mask)
     count = metrics["valid_pixels"]
+    if count:
+        errors = np.abs(
+            prediction[evaluation_mask].astype(np.float64)
+            - target[evaluation_mask].astype(np.float64)
+        )
+        d1_count = int(
+            ((errors > 3.0) & (errors > 0.05 * np.abs(target[evaluation_mask]))).sum()
+        )
+    else:
+        d1_count = 0
     return {
         "valid_pixels": count,
         "epe_px": metrics["abs_error_sum"] / count if count else None,
+        "d1": d1_count / count if count else None,
         "bad1": metrics["bad1_count"] / count if count else None,
         "bad3": metrics["bad3_count"] / count if count else None,
         "_abs_error_sum": metrics["abs_error_sum"],
+        "_d1_count": d1_count,
         "_bad1_count": metrics["bad1_count"],
         "_bad3_count": metrics["bad3_count"],
     }
@@ -246,6 +267,81 @@ def summarize_depth(totals: dict) -> dict:
     return result
 
 
+def load_model_validation_samples(
+    nets: list[dict], args: argparse.Namespace,
+) -> list[dict]:
+    overrides = dict(args.val_manifest_for or [])
+    names = {net["name"] for net in nets}
+    unknown = set(overrides) - names
+    if unknown:
+        raise ValueError(f"--val-manifest-for names do not match --net: {sorted(unknown)}")
+
+    for net in nets:
+        explicit = net["name"] in overrides
+        sibling_manifest = net["path"].parent / "val.txt"
+        candidates = [Path(overrides[net["name"]])] if explicit else []
+        if not explicit and args.val_manifest is not None:
+            candidates.append(args.val_manifest)
+        if not explicit and sibling_manifest not in candidates:
+            candidates.append(sibling_manifest)
+
+        errors = []
+        for manifest in candidates:
+            try:
+                model_samples = read_manifest(manifest)
+                if args.limit is not None:
+                    model_samples = model_samples[:args.limit]
+                if net["is_pim"] and "rgb_dolp" not in model_samples[0]:
+                    raise ValueError("PIM checkpoints require an 8- or 10-field manifest")
+                if net["is_polar_pim"] and "rgb_aolp" not in model_samples[0]:
+                    raise ValueError("DoLP+AoLP checkpoints require a 10-field manifest")
+                attach_sparse_paths(model_samples, manifest, args.sparse_gt_dir)
+                net["manifest"] = manifest
+                net["samples"] = model_samples
+                break
+            except (FileNotFoundError, RuntimeError, ValueError, KeyError) as error:
+                errors.append(f"{manifest}: {error}")
+                if explicit:
+                    break
+        if "samples" not in net:
+            detail = "\n  ".join(errors)
+            raise ValueError(
+                f"No compatible validation manifest found for model {net['name']!r}. "
+                f"Use --val-manifest-for {net['name']} PATH.\n  {detail}"
+            )
+        if args.val_manifest is not None and net["manifest"] != args.val_manifest:
+            logging.info(
+                "%s: using model-specific manifest %s because the shared manifest "
+                "does not match this checkpoint",
+                net["name"], net["manifest"],
+            )
+
+    reference = nets[0]["samples"]
+    reference_keys = [str(sample["key"]) for sample in reference]
+    if len(reference_keys) != len(set(reference_keys)):
+        raise ValueError("Validation manifests must have unique sample keys")
+    shared_fields = ("rgb", "nir", "disparity", "mask", "sparse_gt_depth")
+    for net in nets[1:]:
+        by_key = {str(sample["key"]): sample for sample in net["samples"]}
+        if set(by_key) != set(reference_keys):
+            missing = sorted(set(reference_keys) - set(by_key))
+            extra = sorted(set(by_key) - set(reference_keys))
+            raise ValueError(
+                f"Validation keys for {net['name']!r} differ from {nets[0]['name']!r}; "
+                f"missing={missing[:5]}, extra={extra[:5]}"
+            )
+        aligned = [by_key[key] for key in reference_keys]
+        for reference_sample, model_sample in zip(reference, aligned):
+            for field in shared_fields:
+                if Path(reference_sample[field]).resolve() != Path(model_sample[field]).resolve():
+                    raise ValueError(
+                        f"Validation {field} differs for key {reference_sample['key']!r} "
+                        f"between {nets[0]['name']!r} and {net['name']!r}"
+                    )
+        net["samples"] = aligned
+    return reference
+
+
 def main() -> None:
     args = parse_args()
     if not args.reuse_predictions and not torch.cuda.is_available():
@@ -264,21 +360,10 @@ def main() -> None:
         used_slugs.add(slug)
         nets.append({"name": name, "slug": slug, "path": Path(checkpoint_text)})
 
-    manifest = args.val_manifest or nets[0]["path"].parent / "val.txt"
-    samples = read_manifest(manifest)
-    if args.limit is not None:
-        samples = samples[:args.limit]
-    attach_sparse_paths(samples, manifest, args.sparse_gt_dir)
-    has_dolp = "rgb_dolp" in samples[0]
-
     for net in nets:
         net.update(inspect_checkpoint(net["path"], args))
-        if net["is_pim"] and not has_dolp:
-            raise ValueError(
-                f"PIM model {net['name']!r} requires an 8/10-field PIM validation manifest"
-            )
-        if net["is_polar_pim"] and "rgb_aolp" not in samples[0]:
-            raise ValueError(f"DoLP+AoLP model {net['name']} requires a 10-field manifest")
+    samples = load_model_validation_samples(nets, args)
+    manifest = nets[0]["manifest"]
     alphas = {round(net["alpha"], 12) for net in nets}
     if len(alphas) != 1:
         details = ", ".join(f"{net['name']}={net['alpha']}" for net in nets)
@@ -306,14 +391,18 @@ def main() -> None:
             net["model_type"],
         )
         model = None if args.reuse_predictions else load_model(net, net["path"], args.base_model, device)
-        totals = {"valid_pixels": 0, "abs_error_sum": 0.0, "bad1_count": 0, "bad3_count": 0}
+        totals = {
+            "valid_pixels": 0, "abs_error_sum": 0.0, "d1_count": 0,
+            "bad1_count": 0, "bad3_count": 0,
+        }
         depth_totals = {
             "count": 0, "abs_sum": 0.0, "sq_sum": 0.0,
             "delta1": 0, "delta2": 0, "delta3": 0,
             "invalid_disp": 0, "clipped_disp": 0,
         }
         frames = []
-        for sample_index, sample in enumerate(samples, 1):
+        for sample_index, sample in enumerate(net["samples"], 1):
+            comparison_sample = samples[sample_index - 1]
             key = str(sample["key"])
             prediction_path = net["output"] / "disparity_npy" / f"{key}_disp_px.npy"
             if args.reuse_predictions:
@@ -338,7 +427,7 @@ def main() -> None:
                     left_dolp, right_dolp,
                     left_aolp, right_aolp,
                 )
-            target, target_valid = read_target(sample, comparison_max_disp)
+            target, target_valid = read_target(comparison_sample, comparison_max_disp)
             if prediction.shape != target.shape:
                 raise ValueError(
                     f"Prediction/target shape mismatch for {net['name']}/{key}: "
@@ -347,9 +436,10 @@ def main() -> None:
             record = metric_record(prediction, target, target_valid)
             totals["valid_pixels"] += record["valid_pixels"]
             totals["abs_error_sum"] += record.pop("_abs_error_sum")
+            totals["d1_count"] += record.pop("_d1_count")
             totals["bad1_count"] += record.pop("_bad1_count")
             totals["bad3_count"] += record.pop("_bad3_count")
-            sparse_gt = read_sparse_depth(sample, sparse_calibration)
+            sparse_gt = read_sparse_depth(comparison_sample, sparse_calibration)
             if prediction.shape != sparse_gt.shape:
                 raise ValueError(f"Prediction/sparse GT shape mismatch for {key}")
             depth_metrics = sparse_depth_metrics(
@@ -393,11 +483,19 @@ def main() -> None:
             "max_disp": net["max_disp"],
             "valid_pixels": count,
             "epe_px": totals["abs_error_sum"] / count if count else None,
+            "d1": totals["d1_count"] / count if count else None,
             "bad1": totals["bad1_count"] / count if count else None,
             "bad3": totals["bad3_count"] / count if count else None,
             "frames": frames,
             **summarize_depth(depth_totals),
         }
+        logging.info(
+            "%s pseudo-disparity metrics: EPE=%.4f px, D1=%.2f%% over %d pixels",
+            net["name"],
+            totals["abs_error_sum"] / count if count else float("nan"),
+            100.0 * totals["d1_count"] / count if count else float("nan"),
+            count,
+        )
         logging.info("%s sparse-LiDAR metrics: %s", net["name"], json.dumps(summarize_depth(depth_totals)))
         del model
         gc.collect()
@@ -454,12 +552,17 @@ def main() -> None:
 
     output_summary = {
         "val_manifest": str(manifest),
+        "val_manifests": {net["name"]: str(net["manifest"]) for net in nets},
         "base_model": str(args.base_model),
         "calibration_file": str(args.calibration_file),
         "rectification_alpha": calibration["alpha"],
         "samples": len(samples),
         "eval_min_depth": args.eval_min_depth,
         "eval_max_depth": args.eval_max_depth,
+        "disparity_evaluation": {
+            "epe_px": "mean absolute disparity error over valid pseudo-label pixels",
+            "d1": "fraction with absolute error > 3 px and > 5% of ground-truth disparity",
+        },
         "depth_evaluation": "training sparse_depth_metrics; all valid LiDAR points; no pseudo/prediction-mask filtering",
         "sparse_gt_dir": str(args.sparse_gt_dir) if args.sparse_gt_dir else None,
         "reuse_predictions": args.reuse_predictions,
