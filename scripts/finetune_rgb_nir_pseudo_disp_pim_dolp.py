@@ -1,4 +1,4 @@
-"""Fine-tune RGB/NIR FFS with grayscale DoLP-PIM and unchanged pseudo supervision.
+"""Fine-tune RGB/NIR FFS with DoLP fusion and unchanged pseudo supervision.
 
 Reuse the intensity baseline's split with --baseline-run for a paired comparison.
 RGB/NIR and their DoLP images are rectified together; pseudo labels stay fixed.
@@ -29,6 +29,7 @@ from core.pim_ffs_multiscale import (
 )
 from core.polar_pim_ffs import FastFoundationStereoPolarPIM
 from core.dual_cost_ffs import FastFoundationStereoDualCost
+from core.input_fusion_ffs import FastFoundationStereoInputFusion
 from core.rgb_nir_separate_features import SeparateRGBNIRFeatures
 from rgb_nir_polar_dataset import RGBNIRPolarPseudoDataset, save_polar_manifest
 from stereo_crop_augmentation import RandomStereoCrop
@@ -69,7 +70,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=ROOT / "demo_data/rgb_nir_stereo_calibration.json",
     )
     parser.add_argument("--alpha", type=float)
-    parser.add_argument("--resume", type=Path, help="Resume this PIM run from latest.pt")
+    parser.add_argument("--resume", type=Path, help="Resume this architecture's run from latest.pt")
     parser.add_argument(
         "--baseline-run", type=Path,
         help="Intensity run directory containing train.txt and val.txt; reuse their keys",
@@ -95,12 +96,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--check-data-only", action="store_true")
     parser.add_argument(
         "--architecture",
-        choices=("single-scale", "multiscale", "multiscale-identity", "multiscale-unit-range", "polar", "dual-cost"),
+        choices=("single-scale", "multiscale", "multiscale-identity", "multiscale-unit-range", "polar", "dual-cost", "input-fusion"),
         default="single-scale",
     )
     parser.add_argument(
         "--separate-encoders", action="store_true",
-        help="Use independent RGB/NIR intensity encoders (also supported by dual-cost)",
+        help="Use independent RGB/NIR intensity encoders, including dual-cost and input-fusion",
     )
     parser.add_argument(
         "--random-crop", action="store_true",
@@ -128,6 +129,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "multiscale-unit-range": ROOT / "finetune_pim_dolp_multiscale_identity_unit_range",
             "polar": ROOT / "finetune_pim_polar_multiscale_identity",
             "dual-cost": ROOT / "finetune_rgb_nir_dual_cost_polar",
+            "input-fusion": ROOT / "finetune_rgb_nir_dolp_input_fusion",
         }[args.architecture]
         if args.separate_encoders:
             args.output = args.output.with_name(args.output.name + "_separate_encoders")
@@ -210,6 +212,8 @@ def build_optimizer(model, args: argparse.Namespace):
         )
     if isinstance(model, FastFoundationStereoDualCost):
         encoders = (model.base_model.feature, model.polar_branch.feature)
+    elif isinstance(model, FastFoundationStereoInputFusion):
+        encoders = (model.base_model.feature,)
     else:
         adapter = model.base_model.feature
         encoders = (adapter.primary_feature, adapter.dolp_feature_left, adapter.dolp_feature_right)
@@ -327,6 +331,7 @@ def main(
             "multiscale-unit-range": FastFoundationStereoPIMMultiScaleIdentityUnitRange,
             "polar": FastFoundationStereoPolarPIM,
             "dual-cost": FastFoundationStereoDualCost,
+            "input-fusion": FastFoundationStereoInputFusion,
         }[args.architecture]
         architecture_name = f"FFS_{args.architecture}_PIM"
         fusion_description = (
@@ -353,6 +358,15 @@ def main(
                 "independent intensity and polarization GWC+concat volumes and FFS aggregation; "
                 "concatenate separately sampled geometry evidence at each GRU update"
             )
+        if args.architecture == "input-fusion":
+            architecture_name = "FFS_shallow_DoLP_image_input_fusion"
+            fusion_description = (
+                "independent left/right shallow 16-channel CNNs; intensity and DoLP "
+                "encoded before concat+Conv decoding; I_out = clamp(I + 25.5*tanh(residual), "
+                "0, 255); zero-initialized residual heads; FFS feature extraction after fusion"
+            )
+            dolp_normalization = "DoLP / 255 in shallow CNN; FFS normalizes fused intensity once"
+            auxiliary_input = "existing grayscale DoLP replicated to 3 channels; shallow CNN takes one channel"
     if args.separate_encoders:
         architecture_name += "_independent_RGB_NIR_intensity_encoders"
     for name in dataset_extra_args:
@@ -417,7 +431,7 @@ def main(
     base_model = torch.load(args.model, map_location="cpu", weights_only=False)
     model = model_class(base_model)
     if args.separate_encoders:
-        if args.architecture == "dual-cost":
+        if args.architecture in ("dual-cost", "input-fusion"):
             model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)
         else:
             adapter = model.base_model.feature
@@ -457,6 +471,16 @@ def main(
         "dolp_input": auxiliary_input,
         "dolp_normalization": dolp_normalization,
         "fine_tuning": "full model including all intensity/polarization encoder and matching parameters",
+        **({
+            "fusion_stage": "image input, before all FFS feature/context extraction",
+            "fusion_parameters": sum(p.numel() for p in model.fusion_left.parameters())
+            + sum(p.numel() for p in model.fusion_right.parameters()),
+            "fusion_encoders": "independent left/right shallow CNNs; no FFS DoLP encoder",
+            "fusion_hidden_channels": 16,
+            "fusion_image_normalization": "intensity / 255 inside fusion CNN",
+            "fusion_output": "three-channel 0..255 image with residual bounded to +/-25.5",
+            "additional_losses": [],
+        } if args.architecture == "input-fusion" else {}),
         **({
             "polarization_encoders": "shared left/right weights, independent from intensity encoder",
             "context_source": "left intensity features from RGB/NIR intensity encoder(s)",

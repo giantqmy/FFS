@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 from core.utils.utils import InputPadder  # noqa: E402
 from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
 from core.dual_cost_ffs import FastFoundationStereoDualCost  # noqa: E402
+from core.input_fusion_ffs import FastFoundationStereoInputFusion  # noqa: E402
 from core.rgb_nir_separate_features import SeparateRGBNIRFeatures, separate_rgb_nir_features  # noqa: E402
 from core.polar_pim_ffs import FastFoundationStereoPolarPIM  # noqa: E402
 from core.polar_inputs import read_polar_png, rectify_polar_inputs  # noqa: E402
@@ -128,13 +129,20 @@ def load_model_and_settings(args: argparse.Namespace, device: torch.device):
 
     state_dict = checkpoint["model"]
     is_dual_cost = "dual_cost_volume" in state_dict
-    is_pim = is_dual_cost or any(name.startswith("base_model.feature.fusion_") for name in state_dict)
+    is_input_fusion = "input_fusion_dolp" in state_dict
+    is_pim = is_dual_cost or is_input_fusion or any(
+        name.startswith("base_model.feature.fusion_") for name in state_dict
+    )
     is_multiscale_pim = any(
         name.startswith("base_model.feature.fusion_left.0.") for name in state_dict
     )
     is_identity_multiscale_pim = "base_model.feature.residual_scale" in state_dict
     model = torch.load(args.base_model, map_location="cpu", weights_only=False)
-    if is_dual_cost:
+    if is_input_fusion:
+        model = FastFoundationStereoInputFusion(model)
+        if any(name.startswith("base_model.feature.rgb_feature.") for name in state_dict):
+            model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)
+    elif is_dual_cost:
         model = FastFoundationStereoDualCost(model)
         if any(name.startswith("base_model.feature.rgb_feature.") for name in state_dict):
             model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)
@@ -330,8 +338,10 @@ def main() -> None:
     torch.cuda.set_device(args.gpu)
     device = torch.device(f"cuda:{args.gpu}")
     model, valid_iters, max_disp, alpha, is_pim = load_model_and_settings(args, device)
-    model_type = "dual-cost" if isinstance(model, FastFoundationStereoDualCost) else (
-        "PIM" if is_pim else "intensity-only"
+    model_type = "input-fusion" if isinstance(model, FastFoundationStereoInputFusion) else (
+        "dual-cost" if isinstance(model, FastFoundationStereoDualCost) else (
+            "PIM" if is_pim else "intensity-only"
+        )
     )
     manifest_is_pim = "rgb_dolp" in samples[0]
     if manifest_is_pim != is_pim:
