@@ -29,7 +29,7 @@ from core.pim_ffs_multiscale import (
 )
 from core.polar_pim_ffs import FastFoundationStereoPolarPIM
 from core.dual_cost_ffs import FastFoundationStereoDualCost
-from core.input_fusion_ffs import FastFoundationStereoInputFusion
+from core.input_fusion_ffs import FastFoundationStereoInputFusion, FastFoundationStereoInputPIM
 from core.rgb_nir_separate_features import SeparateRGBNIRFeatures
 from rgb_nir_polar_dataset import RGBNIRPolarPseudoDataset, save_polar_manifest
 from stereo_crop_augmentation import RandomStereoCrop
@@ -96,12 +96,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--check-data-only", action="store_true")
     parser.add_argument(
         "--architecture",
-        choices=("single-scale", "multiscale", "multiscale-identity", "multiscale-unit-range", "polar", "dual-cost", "input-fusion"),
+        choices=("single-scale", "multiscale", "multiscale-identity", "multiscale-unit-range", "polar", "dual-cost", "input-fusion", "input-pim"),
         default="single-scale",
     )
     parser.add_argument(
         "--separate-encoders", action="store_true",
-        help="Use independent RGB/NIR intensity encoders, including dual-cost and input-fusion",
+        help="Use independent RGB/NIR intensity encoders, including dual-cost and input fusion variants",
     )
     parser.add_argument(
         "--random-crop", action="store_true",
@@ -130,6 +130,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "polar": ROOT / "finetune_pim_polar_multiscale_identity",
             "dual-cost": ROOT / "finetune_rgb_nir_dual_cost_polar",
             "input-fusion": ROOT / "finetune_rgb_nir_dolp_input_fusion",
+            "input-pim": ROOT / "finetune_rgb_nir_dolp_input_pim",
         }[args.architecture]
         if args.separate_encoders:
             args.output = args.output.with_name(args.output.name + "_separate_encoders")
@@ -332,6 +333,7 @@ def main(
             "polar": FastFoundationStereoPolarPIM,
             "dual-cost": FastFoundationStereoDualCost,
             "input-fusion": FastFoundationStereoInputFusion,
+            "input-pim": FastFoundationStereoInputPIM,
         }[args.architecture]
         architecture_name = f"FFS_{args.architecture}_PIM"
         fusion_description = (
@@ -358,11 +360,18 @@ def main(
                 "independent intensity and polarization GWC+concat volumes and FFS aggregation; "
                 "concatenate separately sampled geometry evidence at each GRU update"
             )
-        if args.architecture == "input-fusion":
-            architecture_name = "FFS_shallow_DoLP_image_input_fusion"
+        if args.architecture in ("input-fusion", "input-pim"):
+            architecture_name = (
+                "FFS_shallow_DoLP_image_input_PIM" if args.architecture == "input-pim"
+                else "FFS_shallow_DoLP_image_input_fusion"
+            )
+            interaction = (
+                "encoded before 16-channel WaveletPIM and Conv decoding"
+                if args.architecture == "input-pim" else "encoded before concat+Conv decoding"
+            )
             fusion_description = (
-                "independent left/right shallow 16-channel CNNs; intensity and DoLP "
-                "encoded before concat+Conv decoding; I_out = clamp(I + 25.5*tanh(residual), "
+                f"independent left/right shallow 16-channel CNNs; intensity and DoLP {interaction}; "
+                "I_out = clamp(I + 25.5*tanh(residual), "
                 "0, 255); zero-initialized residual heads; FFS feature extraction after fusion"
             )
             dolp_normalization = "DoLP / 255 in shallow CNN; FFS normalizes fused intensity once"
@@ -431,7 +440,7 @@ def main(
     base_model = torch.load(args.model, map_location="cpu", weights_only=False)
     model = model_class(base_model)
     if args.separate_encoders:
-        if args.architecture in ("dual-cost", "input-fusion"):
+        if args.architecture in ("dual-cost", "input-fusion", "input-pim"):
             model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)
         else:
             adapter = model.base_model.feature
@@ -477,10 +486,14 @@ def main(
             + sum(p.numel() for p in model.fusion_right.parameters()),
             "fusion_encoders": "independent left/right shallow CNNs; no FFS DoLP encoder",
             "fusion_hidden_channels": 16,
+            "fusion_interaction": (
+                "WaveletPIM + 1x1 channel projection, one per view"
+                if args.architecture == "input-pim" else "feature concatenation"
+            ),
             "fusion_image_normalization": "intensity / 255 inside fusion CNN",
             "fusion_output": "three-channel 0..255 image with residual bounded to +/-25.5",
             "additional_losses": [],
-        } if args.architecture == "input-fusion" else {}),
+        } if args.architecture in ("input-fusion", "input-pim") else {}),
         **({
             "polarization_encoders": "shared left/right weights, independent from intensity encoder",
             "context_source": "left intensity features from RGB/NIR intensity encoder(s)",

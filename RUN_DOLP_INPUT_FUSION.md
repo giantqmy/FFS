@@ -1,5 +1,9 @@
 # Shallow DoLP input fusion before FFS
 
+For a separate variant that places the existing wavelet PIM between the shallow
+encoders and the image decoder, see `RUN_DOLP_INPUT_PIM.md`. The plain CNN
+configuration documented here remains available as the control experiment.
+
 This ablation reuses the DoLP-PIM trainer's dataset, pseudo labels, masks,
 split reuse, crop augmentation, optimizer and disparity supervision. It changes
 the fusion location to image space, before any FFS feature extraction.

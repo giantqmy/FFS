@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
 from core.dual_cost_ffs import FastFoundationStereoDualCost  # noqa: E402
-from core.input_fusion_ffs import FastFoundationStereoInputFusion  # noqa: E402
+from core.input_fusion_ffs import FastFoundationStereoInputFusion, FastFoundationStereoInputPIM  # noqa: E402
 from core.rgb_nir_separate_features import SeparateRGBNIRFeatures, separate_rgb_nir_features  # noqa: E402
 from core.polar_pim_ffs import FastFoundationStereoPolarPIM  # noqa: E402
 from core.polar_inputs import read_polar_png  # noqa: E402
@@ -122,6 +122,7 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
     state_dict = checkpoint["model"]
     is_dual_cost = "dual_cost_volume" in state_dict
     is_input_fusion = "input_fusion_dolp" in state_dict
+    is_input_pim = "input_fusion_pim" in state_dict
     # is_pim is the legacy flag for models requiring DoLP manifest/input fields.
     is_pim = is_dual_cost or is_input_fusion or any(
         key.startswith("base_model.feature.fusion_") for key in state_dict
@@ -130,13 +131,18 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
         key.startswith("base_model.feature.fusion_left.0.") for key in state_dict
     )
     is_identity_multiscale_pim = "base_model.feature.residual_scale" in state_dict
+    if is_input_pim:
+        model_type = "input-pim"
+    elif is_input_fusion:
+        model_type = "input-fusion"
+    else:
+        model_type = "dual-cost" if is_dual_cost else ("PIM" if is_pim else "intensity-only")
     info = {
         "is_pim": is_pim,
         "is_dual_cost": is_dual_cost,
         "is_input_fusion": is_input_fusion,
-        "model_type": "input-fusion" if is_input_fusion else (
-            "dual-cost" if is_dual_cost else ("PIM" if is_pim else "intensity-only")
-        ),
+        "is_input_pim": is_input_pim,
+        "model_type": model_type,
         "separate_rgb_nir": any(
             key.startswith("feature.rgb_feature.")
             or key.startswith("base_model.feature.rgb_feature.")
@@ -167,7 +173,11 @@ def load_model(info: dict, checkpoint_path: Path, base_model_path: Path, device:
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     model = torch.load(base_model_path, map_location="cpu", weights_only=False)
     if info.get("is_input_fusion", False):
-        model = FastFoundationStereoInputFusion(model)
+        model_class = (
+            FastFoundationStereoInputPIM if info.get("is_input_pim", False)
+            else FastFoundationStereoInputFusion
+        )
+        model = model_class(model)
         if info["separate_rgb_nir"]:
             model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)
     elif info.get("is_dual_cost", False):
