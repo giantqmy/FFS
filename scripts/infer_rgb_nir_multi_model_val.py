@@ -105,7 +105,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def safe_name(name: str) -> str:
-    value = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._")
+    value = re.sub(r"[^\w.-]+", "_", name, flags=re.UNICODE).strip("._")
     if not value:
         raise ValueError(f"Model name has no filesystem-safe characters: {name!r}")
     return value
@@ -355,9 +355,9 @@ def main() -> None:
     used_slugs = set()
     for name, checkpoint_text in args.net:
         slug = safe_name(name)
-        if slug in used_slugs:
+        if slug.casefold() in used_slugs:
             raise ValueError(f"Model names map to the same output directory: {slug}")
-        used_slugs.add(slug)
+        used_slugs.add(slug.casefold())
         nets.append({"name": name, "slug": slug, "path": Path(checkpoint_text)})
 
     for net in nets:
