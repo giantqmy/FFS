@@ -93,6 +93,14 @@ class FastFoundationStereoInputFusion(nn.Module):
 class FastFoundationStereoInputPIM(FastFoundationStereoInputFusion):
     """Put one independent shallow PIM/decoder before each FFS image input."""
 
-    def __init__(self, base_model: nn.Module):
+    def __init__(self, base_model: nn.Module, *, zero_dolp: bool = False):
         super().__init__(base_model, fusion_class=ShallowDoLPInputPIM)
         self.register_buffer("input_fusion_pim", torch.tensor(True))
+        if zero_dolp:
+            self.register_buffer("input_pim_zero_dolp", torch.tensor(True))
+
+    def forward(self, image_left, image_right, dolp_left, dolp_right, **kwargs):
+        if hasattr(self, "input_pim_zero_dolp"):
+            dolp_left = torch.zeros_like(dolp_left)
+            dolp_right = torch.zeros_like(dolp_right)
+        return super().forward(image_left, image_right, dolp_left, dolp_right, **kwargs)

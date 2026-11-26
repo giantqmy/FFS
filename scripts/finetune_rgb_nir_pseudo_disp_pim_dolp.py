@@ -95,6 +95,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--check-data-only", action="store_true")
     parser.add_argument(
+        "--zero-dolp", action="store_true",
+        help="Replace DoLP with zeros inside input-pim during training and evaluation",
+    )
+    parser.add_argument(
         "--architecture",
         choices=("single-scale", "multiscale", "multiscale-identity", "multiscale-unit-range", "polar", "dual-cost", "input-fusion", "input-pim"),
         default="single-scale",
@@ -117,6 +121,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--crop-max-attempts", type=int, default=10)
     args = parser.parse_args(argv)
+    if args.zero_dolp and args.architecture != "input-pim":
+        parser.error("--zero-dolp requires --architecture input-pim")
     if args.architecture in ("polar", "dual-cost") and (
         args.rgb_aolp_dir is None or args.nir_aolp_dir is None
     ):
@@ -134,6 +140,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         }[args.architecture]
         if args.separate_encoders:
             args.output = args.output.with_name(args.output.name + "_separate_encoders")
+        if args.zero_dolp:
+            args.output = args.output.with_name(args.output.name + "_zero_dolp")
     if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0:
         parser.error("epochs and batch-size must be >= 1; lr must be positive")
     if args.workers < 0 or args.valid_iters < 1:
@@ -378,6 +386,11 @@ def main(
             auxiliary_input = "existing grayscale DoLP replicated to 3 channels; shallow CNN takes one channel"
     if args.separate_encoders:
         architecture_name += "_independent_RGB_NIR_intensity_encoders"
+    if args.zero_dolp:
+        architecture_name += "_zero_DoLP"
+        auxiliary_input = "DoLP tensors replaced by zeros inside model during training and inference"
+        dolp_normalization = "zero / 255 = zero at the shallow DoLP encoder input"
+        fusion_description += "; zero DoLP control with identical trainable fusion structure"
     for name in dataset_extra_args:
         if getattr(args, name) is None:
             raise ValueError(f"--{name.replace('_', '-')} is required for this trainer")
@@ -438,7 +451,10 @@ def main(
     torch.cuda.set_device(args.gpu)
     device = torch.device(f"cuda:{args.gpu}")
     base_model = torch.load(args.model, map_location="cpu", weights_only=False)
-    model = model_class(base_model)
+    model = (
+        model_class(base_model, zero_dolp=True) if args.zero_dolp
+        else model_class(base_model)
+    )
     if args.separate_encoders:
         if args.architecture in ("dual-cost", "input-fusion", "input-pim"):
             model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)

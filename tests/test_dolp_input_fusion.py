@@ -243,5 +243,85 @@ class InputPIMTests(InputFusionTests):
             self.assertGreater(sum(g.abs().sum().item() for g in gradients), 0)
 
 
+class ZeroDoLPTests(unittest.TestCase):
+    def test_zeroing_in_train_and_eval_without_removing_pim_parameters(self):
+        torch.manual_seed(17)
+        model = FastFoundationStereoInputPIM(TinyStereo(), zero_dolp=True)
+        reference = FastFoundationStereoInputPIM(TinyStereo())
+        self.assertEqual(sum(p.numel() for p in model.parameters()),
+                         sum(p.numel() for p in reference.parameters()))
+        for fusion in (model.fusion_left, model.fusion_right):
+            nn.init.normal_(fusion.decoder[-1].weight, std=0.02)
+        left, right = torch.rand(2, 3, 12, 16) * 255, torch.rand(2, 3, 12, 16) * 255
+        observed = []
+        hooks = [fusion.dolp_encoder.register_forward_pre_hook(
+            lambda module, inputs: observed.append(inputs[0].detach().clone())
+        ) for fusion in (model.fusion_left, model.fusion_right)]
+        for training in (True, False):
+            model.train(training)
+            a = model(left, right, torch.rand_like(left) * 255, torch.rand_like(right) * 255,
+                      test_mode=True)
+            b = model(left, right, torch.zeros_like(left), torch.zeros_like(right), test_mode=True)
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+            self.assertTrue(torch.isfinite(a).all())
+        for hook in hooks:
+            hook.remove()
+        self.assertEqual(len(observed), 8)
+        self.assertTrue(all(torch.count_nonzero(x).item() == 0 for x in observed))
+        model.train()
+        loss = (model(left, right, left, right, test_mode=True) - 1).square().mean()
+        loss.backward()
+        self.assertGreater(model.fusion_left.decoder[-1].weight.grad.abs().sum().item(), 0)
+        self.assertTrue(all(p.requires_grad for p in model.parameters()))
+
+    def test_zero_mode_survives_both_checkpoint_loaders(self):
+        from infer_rgb_nir_multi_model_val import inspect_checkpoint, load_model
+        from infer_rgb_nir_pseudo_val import load_model_and_settings
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            base = TinyStereo()
+            base_path = directory / "base.pth"
+            torch.save(base, base_path)
+            model = FastFoundationStereoInputPIM(base, zero_dolp=True)
+            model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)
+            for fusion in (model.fusion_left, model.fusion_right):
+                nn.init.normal_(fusion.decoder[-1].weight, std=0.02)
+            model.eval()
+            checkpoint = directory / "zero.pt"
+            torch.save({"model": model.state_dict()}, checkpoint)
+            args = argparse.Namespace(checkpoint=checkpoint, base_model=base_path,
+                                      valid_iters=None, max_disp=None, alpha=None)
+            info = inspect_checkpoint(checkpoint, args)
+            self.assertTrue(info["zero_dolp"])
+            self.assertEqual(info["model_type"], "input-pim-zero-dolp")
+            multi = load_model(info, checkpoint, base_path, torch.device("cpu"))
+            single, _, _, _, _ = load_model_and_settings(args, torch.device("cpu"))
+            left = torch.rand(1, 3, 12, 16) * 255
+            right = torch.rand_like(left) * 255
+            with torch.no_grad():
+                expected = model(left, right, left, right, test_mode=True)
+                for restored in (multi, single):
+                    self.assertTrue(hasattr(restored, "input_pim_zero_dolp"))
+                    actual = restored(left, right, torch.rand_like(left) * 255,
+                                      torch.rand_like(right) * 255, test_mode=True)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_entry_defaults_and_normal_pim_stays_real_dolp(self):
+        from finetune_rgb_nir_dolp_input_pim_zero_crop import DEFAULTS
+        from finetune_rgb_nir_pseudo_disp_pim_dolp import parse_args
+
+        required = ["--rgb-dolp-dir", "left", "--nir-dolp-dir", "right", "--pseudo-root", "pseudo"]
+        args = parse_args([*DEFAULTS, *required])
+        self.assertTrue(args.zero_dolp and args.separate_encoders and args.random_crop)
+        self.assertEqual((args.architecture, args.epochs, args.crop_size), ("input-pim", 20, [384, 512]))
+        self.assertIn("zero", str(args.output))
+        normal = parse_args(["--architecture", "input-pim", *required])
+        self.assertFalse(normal.zero_dolp)
+        self.assertFalse(hasattr(FastFoundationStereoInputPIM(TinyStereo()), "input_pim_zero_dolp"))
+        with self.assertRaises(SystemExit):
+            parse_args(["--zero-dolp", *required])
+
+
 if __name__ == "__main__":
     unittest.main()

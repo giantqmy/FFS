@@ -123,6 +123,7 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
     is_dual_cost = "dual_cost_volume" in state_dict
     is_input_fusion = "input_fusion_dolp" in state_dict
     is_input_pim = "input_fusion_pim" in state_dict
+    zero_dolp = "input_pim_zero_dolp" in state_dict
     # is_pim is the legacy flag for models requiring DoLP manifest/input fields.
     is_pim = is_dual_cost or is_input_fusion or any(
         key.startswith("base_model.feature.fusion_") for key in state_dict
@@ -132,7 +133,7 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
     )
     is_identity_multiscale_pim = "base_model.feature.residual_scale" in state_dict
     if is_input_pim:
-        model_type = "input-pim"
+        model_type = "input-pim-zero-dolp" if zero_dolp else "input-pim"
     elif is_input_fusion:
         model_type = "input-fusion"
     else:
@@ -142,6 +143,7 @@ def inspect_checkpoint(path: Path, args: argparse.Namespace) -> dict:
         "is_dual_cost": is_dual_cost,
         "is_input_fusion": is_input_fusion,
         "is_input_pim": is_input_pim,
+        "zero_dolp": zero_dolp,
         "model_type": model_type,
         "separate_rgb_nir": any(
             key.startswith("feature.rgb_feature.")
@@ -177,7 +179,10 @@ def load_model(info: dict, checkpoint_path: Path, base_model_path: Path, device:
             FastFoundationStereoInputPIM if info.get("is_input_pim", False)
             else FastFoundationStereoInputFusion
         )
-        model = model_class(model)
+        model = (
+            model_class(model, zero_dolp=True) if info.get("zero_dolp", False)
+            else model_class(model)
+        )
         if info["separate_rgb_nir"]:
             model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)
     elif info.get("is_dual_cost", False):

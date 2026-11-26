@@ -131,6 +131,7 @@ def load_model_and_settings(args: argparse.Namespace, device: torch.device):
     is_dual_cost = "dual_cost_volume" in state_dict
     is_input_fusion = "input_fusion_dolp" in state_dict
     is_input_pim = "input_fusion_pim" in state_dict
+    zero_dolp = "input_pim_zero_dolp" in state_dict
     is_pim = is_dual_cost or is_input_fusion or any(
         name.startswith("base_model.feature.fusion_") for name in state_dict
     )
@@ -141,7 +142,7 @@ def load_model_and_settings(args: argparse.Namespace, device: torch.device):
     model = torch.load(args.base_model, map_location="cpu", weights_only=False)
     if is_input_fusion:
         model_class = FastFoundationStereoInputPIM if is_input_pim else FastFoundationStereoInputFusion
-        model = model_class(model)
+        model = model_class(model, zero_dolp=True) if zero_dolp else model_class(model)
         if any(name.startswith("base_model.feature.rgb_feature.") for name in state_dict):
             model.base_model.feature = SeparateRGBNIRFeatures(model.base_model.feature)
     elif is_dual_cost:
@@ -341,7 +342,7 @@ def main() -> None:
     device = torch.device(f"cuda:{args.gpu}")
     model, valid_iters, max_disp, alpha, is_pim = load_model_and_settings(args, device)
     if isinstance(model, FastFoundationStereoInputPIM):
-        model_type = "input-pim"
+        model_type = "input-pim-zero-dolp" if hasattr(model, "input_pim_zero_dolp") else "input-pim"
     elif isinstance(model, FastFoundationStereoInputFusion):
         model_type = "input-fusion"
     else:

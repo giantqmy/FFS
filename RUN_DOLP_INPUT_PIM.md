@@ -1,5 +1,8 @@
 # Shallow PIM fusion with image decoding before FFS
 
+For the identical model trained with DoLP inputs replaced by zeros, see
+`RUN_DOLP_INPUT_PIM_ZERO.md` and its separate training entry point.
+
 This is a separate experiment from the plain-convolution input-fusion model.
 It follows the image-fusion-then-stereo layout discussed for PF-IGEV, while
 reusing this repository's existing wavelet PIM instead of the paper's attention
