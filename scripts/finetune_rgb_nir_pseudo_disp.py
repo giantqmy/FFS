@@ -283,6 +283,7 @@ class RGBNIRPseudoDisparityDataset(Dataset):
         self.calibration = calibration
         self.max_disp = float(max_disp)
         self.sparse_eval_indices: set[int] = set()
+        self.sparse_train_indices: set[int] = set()
         rgb = index_files(rgb_dir, "_S0_rgb.png")
         nir = index_files(nir_dir, "_S0_nir.png")
         disparities = index_files(pseudo_root / "disparity_left_npy", "_disp_left_px.npy")
@@ -313,7 +314,14 @@ class RGBNIRPseudoDisparityDataset(Dataset):
         return len(self.samples)
 
     def set_sparse_eval_indices(self, indices: list[int]) -> None:
+        if set(indices) & self.sparse_train_indices:
+            raise ValueError("LiDAR training and validation indices must be disjoint")
         self.sparse_eval_indices = set(indices)
+
+    def set_sparse_train_indices(self, indices: list[int]) -> None:
+        if set(indices) & self.sparse_eval_indices:
+            raise ValueError("LiDAR training and validation indices must be disjoint")
+        self.sparse_train_indices = set(indices)
 
     def __getitem__(self, index: int) -> dict:
         rgb_path, nir_path, disparity_path, mask_path, sparse_gt_path, key = self.samples[index]
@@ -357,7 +365,7 @@ class RGBNIRPseudoDisparityDataset(Dataset):
         )
         disparity = np.where(valid, disparity, 0.0).astype(np.float32)
         sparse_gt_m = np.zeros((expected_h, expected_w), dtype=np.float32)
-        if index in self.sparse_eval_indices:
+        if index in self.sparse_eval_indices or index in self.sparse_train_indices:
             sparse_gt_u16 = cv2.imread(str(sparse_gt_path), cv2.IMREAD_UNCHANGED)
             if (
                 sparse_gt_u16 is None

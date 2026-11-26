@@ -1,5 +1,8 @@
 # Front-end PIM control with zero DoLP
 
+For a new control that also supervises training-split LiDAR points, see
+`RUN_DOLP_INPUT_PIM_ZERO_LIDAR.md`. This original entry remains pseudo-only.
+
 Entry point: `scripts/finetune_rgb_nir_dolp_input_pim_zero_crop.py`.
 
 This trains the same front-end shallow-convolution/PIM/image-decoder model as
