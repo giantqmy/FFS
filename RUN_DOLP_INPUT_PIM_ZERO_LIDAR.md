@@ -1,5 +1,9 @@
 # Zero-DoLP input PIM with pseudo-disparity and training LiDAR supervision
 
+For the separate variant that preserves both original disparity loss terms
+and the pseudo mask, then adds radius-5 local metric-depth L1, see
+`RUN_DOLP_INPUT_PIM_ZERO_LOCAL_DEPTH.md`.
+
 Entry point: `scripts/finetune_rgb_nir_dolp_input_pim_zero_lidar_crop.py`.
 
 This is the first control experiment for changing supervision. It keeps the

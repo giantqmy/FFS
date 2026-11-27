@@ -35,7 +35,9 @@ from core.rgb_nir_separate_features import SeparateRGBNIRFeatures
 from rgb_nir_polar_dataset import RGBNIRPolarPseudoDataset, save_polar_manifest
 from stereo_crop_augmentation import RandomStereoCrop
 from finetune_rgb_nir_depth import seed_everything, sequence_loss, to_yamlable
-from pseudo_lidar_loss import lidar_disparity_target, pseudo_lidar_sequence_loss
+from pseudo_lidar_loss import (
+    lidar_disparity_target, pseudo_lidar_sequence_loss, pseudo_local_lidar_sequence_loss,
+)
 from finetune_rgb_nir_dolp_pim_pseudo_disp import RGBNIRDoLPPseudoDataset, save_manifest
 from finetune_rgb_nir_pseudo_disp import (
     disparity_metrics,
@@ -93,6 +95,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Training LiDAR disparity sequence-loss weight; zero keeps pseudo-only supervision")
     parser.add_argument("--lidar-min-depth", type=float, default=0.1)
     parser.add_argument("--lidar-max-depth", type=float, default=200.0)
+    parser.add_argument("--lidar-loss-type", choices=("disparity", "local-depth"), default="disparity")
+    parser.add_argument("--lidar-radius", type=int, default=5,
+                        help="Local depth supervision radius; 5 means an 11x11 square")
+    parser.add_argument("--lidar-min-disp", type=float, default=0.1,
+                        help="Disparity floor in px for stable local depth conversion")
     parser.add_argument("--eval-min-depth", type=float, default=0.1)
     parser.add_argument("--eval-max-depth", type=float, default=200.0)
     parser.add_argument("--val-fraction", type=float, default=0.1)
@@ -149,7 +156,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if args.zero_dolp:
             args.output = args.output.with_name(args.output.name + "_zero_dolp")
         if args.lidar_loss_weight > 0:
-            args.output = args.output.with_name(args.output.name + "_lidar")
+            suffix = "_lidar_local_depth" if args.lidar_loss_type == "local-depth" else "_lidar"
+            args.output = args.output.with_name(args.output.name + suffix)
+    if args.lidar_radius < 0 or not math.isfinite(args.lidar_min_disp) or not 0 < args.lidar_min_disp < args.max_disp:
+        parser.error("Require lidar-radius >= 0 and finite 0 < lidar-min-disp < max-disp")
     if not math.isfinite(args.lidar_loss_weight) or args.lidar_loss_weight < 0:
         parser.error("--lidar-loss-weight must be finite and >= 0")
     if not (math.isfinite(args.lidar_min_depth) and math.isfinite(args.lidar_max_depth)
@@ -267,6 +277,7 @@ def run_phase(model, loader, optimizer, scaler, device, args, calibration, epoch
     loss_parts = {"loss_pseudo": 0.0, "loss_lidar": 0.0, "loss_lidar_weighted": 0.0}
     lidar_pixels = 0
     replaced_pixels = 0
+    neighborhood_pairs = 0
     context = torch.enable_grad() if training else torch.no_grad()
     with context:
         for step, batch in enumerate(loader, start=1):
@@ -286,18 +297,22 @@ def run_phase(model, loader, optimizer, scaler, device, args, calibration, epoch
                 optimize_build_volume="pytorch1",
             )
             if lidar_training:
-                loss, details = pseudo_lidar_sequence_loss(
+                loss_function = pseudo_local_lidar_sequence_loss if args.lidar_loss_type == "local-depth" else pseudo_lidar_sequence_loss
+                local_options = dict(radius=args.lidar_radius, min_disp=args.lidar_min_disp) if args.lidar_loss_type == "local-depth" else {}
+                loss, details = loss_function(
                     init_disp, predictions, gt_disp, valid,
                     batch["sparse_gt_depth"].to(device, non_blocking=True),
                     focal_baseline=calibration["fx"] * calibration["baseline"],
                     max_disp=args.max_disp, min_depth=args.lidar_min_depth,
                     max_depth=args.lidar_max_depth, gamma=args.gamma,
                     lidar_weight=args.lidar_loss_weight,
+                    **local_options,
                 )
                 for name in loss_parts:
                     loss_parts[name] += details[name]
                 lidar_pixels += details["lidar_valid_pixels"]
                 replaced_pixels += details["pseudo_pixels_replaced"]
+                neighborhood_pairs += details.get("lidar_neighborhood_pairs", 0)
             else:
                 loss, details = sequence_loss(init_disp, predictions, gt_disp, valid, args.gamma)
             if not torch.isfinite(loss):
@@ -342,6 +357,8 @@ def run_phase(model, loader, optimizer, scaler, device, args, calibration, epoch
                            for name, value in loss_parts.items()})
             result["train_lidar_valid_pixels"] = lidar_pixels
             result["train_pseudo_pixels_replaced"] = replaced_pixels
+            if args.lidar_loss_type == "local-depth":
+                result["train_lidar_neighborhood_pairs"] = neighborhood_pairs
         if crop is not None:
             result["train_cropped_batches"] = cropped_batches
         result["train_disp_mae_px"] = totals["abs_sum"] / count if count else None
@@ -480,8 +497,12 @@ def main(
         )
         if not lidar_mask.any():
             raise RuntimeError("First checked training sample/crop has no usable LiDAR points")
+        priority = (
+            f"local depth L1 radius={args.lidar_radius}; original pseudo losses and mask unchanged"
+            if args.lidar_loss_type == "local-depth" else "LiDAR overrides pseudo at valid LiDAR points"
+        )
         print(f"Training LiDAR check: pixels={int(lidar_mask.sum())}, "
-              f"weight={args.lidar_loss_weight}; LiDAR overrides pseudo at valid LiDAR points", flush=True)
+              f"weight={args.lidar_loss_weight}; {priority}", flush=True)
     sparse_count = int((
         (val_sample["sparse_gt_depth"] >= args.eval_min_depth)
         & (val_sample["sparse_gt_depth"] <= args.eval_max_depth)
@@ -539,6 +560,14 @@ def main(
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
         previous_config = checkpoint.get("run_config", {})
         previous_weight = float(previous_config.get("lidar_loss_weight", 0.0))
+        if args.lidar_loss_weight > 0 and (
+            previous_config.get("lidar_loss_type", "disparity") != args.lidar_loss_type
+            or (args.lidar_loss_type == "local-depth" and (
+                int(previous_config.get("lidar_radius", 5)) != args.lidar_radius
+                or float(previous_config.get("lidar_min_disp", 0.1)) != args.lidar_min_disp
+            ))
+        ):
+            raise ValueError("Resume must keep the same LiDAR loss type, radius and disparity floor")
         if previous_weight != args.lidar_loss_weight or (args.lidar_loss_weight > 0 and any(
             float(previous_config.get(name, default)) != getattr(args, name)
             for name, default in (("lidar_min_depth", 0.1), ("lidar_max_depth", 200.0))
@@ -572,7 +601,7 @@ def main(
             ),
             "fusion_image_normalization": "intensity / 255 inside fusion CNN",
             "fusion_output": "three-channel 0..255 image with residual bounded to +/-25.5",
-            "additional_losses": ["training sparse-LiDAR disparity sequence loss"] if args.lidar_loss_weight > 0 else [],
+            "additional_losses": [f"training sparse-LiDAR {args.lidar_loss_type} loss"] if args.lidar_loss_weight > 0 else [],
         } if args.architecture in ("input-fusion", "input-pim") else {}),
         **({
             "polarization_encoders": "shared left/right weights, independent from intensity encoder",
@@ -586,12 +615,13 @@ def main(
         "fx_rectified": calibration["fx"],
         "baseline_m": calibration["baseline"],
         "loss": (
-            "pseudo sequence loss + lidar_loss_weight * sparse LiDAR disparity sequence loss"
+            f"pseudo sequence loss + lidar_loss_weight * sparse LiDAR {args.lidar_loss_type} loss"
             if args.lidar_loss_weight > 0 else "unchanged: initial SmoothL1 plus gamma-weighted iterative L1"
         ),
         "label": (
             "pseudo labels outside reliable LiDAR points; LiDAR overrides pseudo at training LiDAR points"
-            if args.lidar_loss_weight > 0 else "fixed rectified pseudo disparity and original LR-consistency mask"
+            if args.lidar_loss_weight > 0 and args.lidar_loss_type == "disparity"
+            else "fixed rectified pseudo disparity and original LR-consistency mask"
         ),
         **({
             "lidar_supervision": {
@@ -605,6 +635,22 @@ def main(
                 "validation_loss": "original pseudo sequence loss only; LiDAR supplies depth metrics",
             },
         } if args.lidar_loss_weight > 0 else {}),
+        **({
+            "lidar_supervision": {
+                "split": "training keys only; validation supplies evaluation metrics only",
+                "projection": "rectify_sparse_left_depth: forward projection with nearest-depth z-buffer",
+                "target": "metric depth at each rectified LiDAR point, compared to its square neighborhood",
+                "radius": args.lidar_radius, "window_size": 2 * args.lidar_radius + 1,
+                "depth_prediction": "fx * baseline / clamp_min(disparity.float(), lidar_min_disp)",
+                "centers": "same depth/disparity range and right correspondence checks as LiDAR disparity targets",
+                "neighbors": "in current image/crop only; no zero padding; overlapping pairs counted separately",
+                "normalization": "mean absolute metric depth error over all valid point-neighbor pairs",
+                "iterations": "all full-resolution iterative predictions weighted by gamma**(N-i-1)",
+                "pseudo_conflicts": "original pseudo mask and both loss terms unchanged; losses additive",
+                "initial_prediction": "original pseudo SmoothL1 only; local LiDAR loss uses iterative predictions",
+                "validation_loss": "original pseudo sequence loss only",
+            },
+        } if args.lidar_loss_weight > 0 and args.lidar_loss_type == "local-depth" else {}),
         "best_model_selection": "minimum validation sparse-LiDAR depth MAE",
         "training_augmentation": {
             "random_crop": args.random_crop,

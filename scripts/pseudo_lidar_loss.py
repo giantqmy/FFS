@@ -61,3 +61,66 @@ def pseudo_lidar_sequence_loss(
         "pseudo_pixels_replaced": int((pseudo_valid.bool() & lidar_valid).sum()),
     })
     return loss, details
+
+
+def local_lidar_depth_loss(
+    predictions, lidar_depth, *, focal_baseline, max_disp, min_depth, max_depth,
+    gamma, radius=5, min_disp=0.1,
+):
+    """Mean |fx*B/d(u+dx,v+dy)-Z_lidar| over each point's square neighborhood.
+
+    Radius 5 means 11x11. Each overlapping point-neighbor pair remains an
+    independent target; out-of-image neighbors are excluded, never padded.
+    Prediction validity is not used to drop bad predictions. A fixed positive
+    disparity floor stabilizes depth conversion, computed in float32.
+    """
+    if radius < 0 or not 0 < min_disp < max_disp:
+        raise ValueError("Require radius >= 0 and 0 < minimum disparity < max_disp")
+    _, centers = lidar_disparity_target(
+        lidar_depth, focal_baseline, max_disp, min_depth, max_depth,
+    )
+    b, _, h, w = lidar_depth.shape
+    center_indices = centers[:, 0].nonzero(as_tuple=False)
+    offsets = torch.arange(-radius, radius + 1, device=lidar_depth.device)
+    dy, dx = torch.meshgrid(offsets, offsets, indexing="ij")
+    yy = center_indices[:, 1:2] + dy.flatten()[None]
+    xx = center_indices[:, 2:3] + dx.flatten()[None]
+    inside = (xx >= 0) & (xx < w) & (yy >= 0) & (yy < h)
+    indices = ((center_indices[:, 0:1] * h + yy) * w + xx)[inside]
+    target = lidar_depth[:, 0][centers[:, 0]].float()[:, None].expand_as(xx)[inside]
+    loss = predictions[-1].float().sum() * 0.0
+    for index, prediction in enumerate(predictions):
+        if prediction.shape != lidar_depth.shape:
+            raise ValueError("Local LiDAR loss expects full-resolution Bx1xHxW disparities")
+        if indices.numel():
+            sampled = prediction.float().reshape(-1)[indices]
+            if not torch.isfinite(sampled).all():
+                raise FloatingPointError("Non-finite predicted disparity in a LiDAR neighborhood")
+            predicted_depth = float(focal_baseline) / sampled.clamp_min(min_disp)
+            loss = loss + gamma ** (len(predictions) - index - 1) * (predicted_depth - target).abs().mean()
+        else:
+            loss = loss + prediction.float().sum() * 0.0
+    return loss, {"lidar_valid_pixels": int(centers.sum()),
+                  "lidar_neighborhood_pairs": indices.numel()}
+
+
+def pseudo_local_lidar_sequence_loss(
+    init_disp, predictions, pseudo_disp, pseudo_valid, lidar_depth,
+    *, focal_baseline, max_disp, min_depth, max_depth, gamma, lidar_weight,
+    radius=5, min_disp=0.1,
+):
+    """Keep both original pseudo loss terms/mask intact and add local depth L1."""
+    pseudo_loss, details = sequence_loss(init_disp, predictions, pseudo_disp, pseudo_valid, gamma)
+    lidar_loss, counts = local_lidar_depth_loss(
+        predictions, lidar_depth, focal_baseline=focal_baseline, max_disp=max_disp,
+        min_depth=min_depth, max_depth=max_depth, gamma=gamma, radius=radius,
+        min_disp=min_disp,
+    )
+    loss = pseudo_loss + lidar_weight * lidar_loss
+    details.update({
+        "loss": float(loss.detach()), "loss_pseudo": float(pseudo_loss.detach()),
+        "loss_lidar": float(lidar_loss.detach()),
+        "loss_lidar_weighted": float((lidar_weight * lidar_loss).detach()),
+        "pseudo_pixels_replaced": 0, **counts,
+    })
+    return loss, details
