@@ -183,6 +183,26 @@ class SparseLiDARLossTests(unittest.TestCase):
         self.assertEqual(result['val_sparse_gt_pixels'], 12*16)
         self.assertNotIn('val_loss_lidar', result)
 
+    def test_real_and_zero_dolp_lidar_entries_match_except_for_zeroing(self):
+        from finetune_rgb_nir_pseudo_disp_pim_dolp import parse_args
+        from finetune_rgb_nir_dolp_input_pim_lidar_crop import DEFAULTS as REAL_DEFAULTS
+        from finetune_rgb_nir_dolp_input_pim_zero_lidar_crop import DEFAULTS as ZERO_DEFAULTS
+
+        required = ['--rgb-dolp-dir', 'left', '--nir-dolp-dir', 'right', '--pseudo-root', 'pseudo']
+        real = parse_args([*REAL_DEFAULTS, *required])
+        zero = parse_args([*ZERO_DEFAULTS, *required])
+
+        self.assertEqual(real.architecture, zero.architecture)
+        self.assertEqual(real.separate_encoders, zero.separate_encoders)
+        self.assertEqual(real.epochs, zero.epochs)
+        self.assertEqual(real.crop_size, zero.crop_size)
+        self.assertEqual(real.lidar_loss_weight, zero.lidar_loss_weight)
+        self.assertEqual(real.lidar_loss_type, 'disparity')
+        self.assertTrue(real.random_crop and real.separate_encoders)
+        self.assertFalse(real.zero_dolp)
+        self.assertTrue(zero.zero_dolp)
+        self.assertNotEqual(real.output, zero.output)
+
 
 if __name__ == '__main__':
     unittest.main()

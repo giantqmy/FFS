@@ -103,10 +103,10 @@ training LiDAR and synchronized crop. During training, ensure
 `train_lidar_valid_pixels` is nonzero. Existing single-/multi-model evaluators
 already detect the zero-DoLP model; no new inference architecture is required.
 
-The real-DoLP counterpart is also supported by the existing
-`finetune_rgb_nir_dolp_input_pim_crop.py` entry with the same positive
-`--lidar-loss-weight`, ranges, split, original pretrained weights and a new
-output directory. Compare that run against this zero-input control to isolate
-polarization's contribution under identical supervision.
+The dedicated real-DoLP counterpart is
+`scripts/finetune_rgb_nir_dolp_input_pim_lidar_crop.py`; see
+`RUN_DOLP_INPUT_PIM_LIDAR.md` for the paired training command and comparison
+notes. It keeps the same supervision and training settings while using the
+measured DoLP inputs.
 
 Checks: `python -m unittest discover -s tests -v`.
