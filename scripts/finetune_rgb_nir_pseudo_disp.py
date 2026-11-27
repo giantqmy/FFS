@@ -26,6 +26,7 @@ ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(ROOT))
 
 from finetune_rgb_nir_depth import seed_everything, sequence_loss, to_yamlable  # noqa: E402
+from pseudo_lidar_loss import pseudo_lidar_sequence_loss  # noqa: E402
 from stereo_crop_augmentation import RandomStereoCrop  # noqa: E402
 
 
@@ -77,6 +78,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--valid-iters", type=int, default=22)
     parser.add_argument("--max-disp", type=float, default=192.0)
     parser.add_argument("--gamma", type=float, default=0.9)
+    parser.add_argument("--lidar-loss-weight", type=float, default=0.0,
+                        help="Training sparse LiDAR disparity loss weight; zero keeps pseudo-only supervision")
+    parser.add_argument("--lidar-min-depth", type=float, default=0.1)
+    parser.add_argument("--lidar-max-depth", type=float, default=200.0)
     parser.add_argument("--val-fraction", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--limit", type=int)
@@ -98,6 +103,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("Require 0 < --eval-min-depth < --eval-max-depth")
     if not 0.0 < args.gamma <= 1.0:
         parser.error("--gamma must be in (0, 1]")
+    if not np.isfinite(args.lidar_loss_weight) or args.lidar_loss_weight < 0:
+        parser.error("--lidar-loss-weight must be finite and >= 0")
+    if not (np.isfinite(args.lidar_min_depth) and np.isfinite(args.lidar_max_depth)
+            and 0 < args.lidar_min_depth < args.lidar_max_depth):
+        parser.error("Require finite 0 < --lidar-min-depth < --lidar-max-depth")
     if not 0.0 < args.val_fraction < 1.0:
         parser.error("--val-fraction must be between 0 and 1")
     if args.limit is not None and args.limit < 2:
@@ -507,6 +517,8 @@ def main(
     if args.baseline_run is not None:
         train_indices, val_indices = baseline_split_indices(dataset, args.baseline_run)
     dataset.set_sparse_eval_indices(val_indices)
+    if args.lidar_loss_weight > 0:
+        dataset.set_sparse_train_indices(train_indices)
     args.output.mkdir(parents=True, exist_ok=True)
     save_manifest(args.output / "train.txt", dataset, train_indices)
     save_manifest(args.output / "val.txt", dataset, val_indices)
@@ -638,7 +650,20 @@ def main(
         "rectification_alpha": alpha,
         "fx_rectified": calibration["fx"],
         "baseline_m": calibration["baseline"],
-        "loss": "unchanged: initial SmoothL1 plus gamma-weighted iterative L1",
+        "loss": (
+            "pseudo sequence loss outside reliable training LiDAR points + "
+            "lidar_loss_weight * sparse LiDAR disparity sequence loss"
+            if args.lidar_loss_weight > 0
+            else "unchanged: initial SmoothL1 plus gamma-weighted iterative L1"
+        ),
+        "lidar_loss_weight": args.lidar_loss_weight,
+        "lidar_supervision": ({
+            "split": "training keys only; validation LiDAR never enters the training loss",
+            "target": "rectified disparity = fx * baseline / rectified Z depth",
+            "depth_range_m": [args.lidar_min_depth, args.lidar_max_depth],
+            "pseudo_conflicts": "remove every reliable LiDAR position from pseudo supervision",
+            "normalization": "pseudo and sparse LiDAR means normalized independently",
+        } if args.lidar_loss_weight > 0 else None),
         "label": "rectified left pseudo disparity filtered by LR-consistency mask",
         "validation_metrics": (
             "predicted depth from final disparity compared with rectified raw LiDAR "
@@ -675,6 +700,9 @@ def main(
             loss_sum = 0.0
             batches = 0
             disparity_totals = {"count": 0, "abs_sum": 0.0, "bad1": 0, "bad3": 0}
+            loss_parts = {"loss_pseudo": 0.0, "loss_lidar": 0.0, "loss_lidar_weighted": 0.0}
+            lidar_pixels = 0
+            replaced_pixels = 0
             depth_totals = {
                 "count": 0,
                 "abs_sum": 0.0,
@@ -707,9 +735,22 @@ def main(
                         test_mode=False,
                         optimize_build_volume="pytorch1",
                     )
-                    loss, details = sequence_loss(
-                        init_disp, predictions, gt_disp, valid, args.gamma
-                    )
+                    if phase == "train" and args.lidar_loss_weight > 0:
+                        loss, details = pseudo_lidar_sequence_loss(
+                            init_disp, predictions, gt_disp, valid, sparse_gt_depth,
+                            focal_baseline=calibration["fx"] * calibration["baseline"],
+                            max_disp=int(args.max_disp), min_depth=args.lidar_min_depth,
+                            max_depth=args.lidar_max_depth, gamma=args.gamma,
+                            lidar_weight=args.lidar_loss_weight,
+                        )
+                        for name in loss_parts:
+                            loss_parts[name] += details[name]
+                        lidar_pixels += details["lidar_valid_pixels"]
+                        replaced_pixels += details["pseudo_pixels_replaced"]
+                    else:
+                        loss, details = sequence_loss(
+                            init_disp, predictions, gt_disp, valid, args.gamma
+                        )
                     if not torch.isfinite(loss):
                         raise FloatingPointError(
                             f"Non-finite loss: {details}; keys={batch['key']}"
@@ -738,17 +779,32 @@ def main(
                     loss_sum += float(loss.detach())
                     batches += 1
                     if step == 1 or step == len(loader) or step % 20 == 0:
+                        supervision_log = (
+                            f"pseudo={details['loss_pseudo']:.6f} "
+                            f"lidar={details['loss_lidar']:.6f} "
+                            f"weighted_lidar={details['loss_lidar_weighted']:.6f} "
+                            f"lidar_pixels={details['lidar_valid_pixels']} "
+                            if phase == "train" and args.lidar_loss_weight > 0 else ""
+                        )
                         print(
                             f"epoch {epoch + 1}/{args.epochs} {phase} {step}/{len(loader)} "
                             f"loss={details['loss']:.6f} "
                             f"init_disp={details['loss_init_disp']:.6f} "
                             f"iter_disp={details['loss_disp']:.6f} "
+                            f"{supervision_log}"
                             f"input_hw={tuple(batch['left'].shape[-2:])}",
                             flush=True,
                         )
 
             epoch_result[f"{phase}_loss"] = loss_sum / max(batches, 1)
             if phase == "train":
+                if args.lidar_loss_weight > 0:
+                    if lidar_pixels == 0:
+                        raise RuntimeError("Training epoch had no usable LiDAR disparity pixels")
+                    for name, value in loss_parts.items():
+                        epoch_result[f"train_{name}"] = value / max(batches, 1)
+                    epoch_result["train_lidar_valid_pixels"] = lidar_pixels
+                    epoch_result["train_pseudo_pixels_replaced"] = replaced_pixels
                 if crop is not None:
                     epoch_result["train_cropped_batches"] = cropped_batches
                 count = disparity_totals["count"]

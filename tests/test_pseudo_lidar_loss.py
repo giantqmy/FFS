@@ -203,6 +203,18 @@ class SparseLiDARLossTests(unittest.TestCase):
         self.assertTrue(zero.zero_dolp)
         self.assertNotEqual(real.output, zero.output)
 
+    def test_rgb_nir_only_lidar_entry_uses_matched_supervision_without_polar_inputs(self):
+        from finetune_rgb_nir_pseudo_disp import parse_args
+        from finetune_rgb_nir_lidar_disp_crop import DEFAULTS
+
+        args = parse_args([*DEFAULTS, '--pseudo-root', 'pseudo'])
+        self.assertTrue(args.separate_encoders and args.random_crop)
+        self.assertEqual(args.crop_size, [384, 512])
+        self.assertEqual(args.epochs, 20)
+        self.assertEqual(args.lidar_loss_weight, 1.0)
+        self.assertEqual((args.lidar_min_depth, args.lidar_max_depth), (0.1, 200.0))
+        self.assertIsNone(getattr(args, 'rgb_dolp_dir', None))
+
 
 if __name__ == '__main__':
     unittest.main()

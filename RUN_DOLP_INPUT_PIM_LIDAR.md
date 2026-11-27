@@ -49,3 +49,6 @@ result against the zero-DoLP run using the same validation/test samples and
 report disparity metrics and LiDAR depth metrics separately.
 
 Checks: `python -m unittest discover -s tests -v`.
+
+The RGB/NIR-only matched-supervision ablation is documented in
+`RUN_RGB_NIR_LIDAR_DISP.md`.
