@@ -174,18 +174,18 @@ class InputFusionTests(unittest.TestCase):
                          {id(p) for p in model.base_model.feature.parameters()})
 
     def test_entry_defaults_and_existing_architecture_detection(self):
-        from finetune_rgb_nir_dolp_input_fusion_crop import DEFAULTS as CONV_DEFAULTS
-        from finetune_rgb_nir_dolp_input_pim_crop import DEFAULTS as PIM_DEFAULTS
+        from train import _config_tokens, load_profile
         from finetune_rgb_nir_pseudo_disp_pim_dolp import parse_args
         from infer_rgb_nir_multi_model_val import inspect_checkpoint
 
         required = ["--rgb-dolp-dir", "left", "--nir-dolp-dir", "right", "--pseudo-root", "pseudo"]
-        DEFAULTS = PIM_DEFAULTS if self.architecture == "input-pim" else CONV_DEFAULTS
-        args = parse_args([*DEFAULTS, *required])
+        profile = "dolp-input-pim" if self.architecture == "input-pim" else "dolp-input-fusion"
+        defaults = _config_tokens(load_profile(ROOT / "configs/train.yaml", profile))
+        args = parse_args([*defaults, *required])
         self.assertEqual((args.architecture, args.epochs, args.crop_size),
                          (self.architecture, 20, [384, 512]))
         self.assertTrue(args.separate_encoders and args.random_crop)
-        self.assertEqual(parse_args([*DEFAULTS, *required, "--epochs", "2"]).epochs, 2)
+        self.assertEqual(parse_args([*defaults, *required, "--epochs", "2"]).epochs, 2)
         self.assertEqual(parse_args(required).architecture, "single-scale")
         self.assertEqual(parse_args(required).epochs, 5)
         cases = [
@@ -308,11 +308,12 @@ class ZeroDoLPTests(unittest.TestCase):
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_entry_defaults_and_normal_pim_stays_real_dolp(self):
-        from finetune_rgb_nir_dolp_input_pim_zero_crop import DEFAULTS
+        from train import _config_tokens, load_profile
         from finetune_rgb_nir_pseudo_disp_pim_dolp import parse_args
 
         required = ["--rgb-dolp-dir", "left", "--nir-dolp-dir", "right", "--pseudo-root", "pseudo"]
-        args = parse_args([*DEFAULTS, *required])
+        defaults = _config_tokens(load_profile(ROOT / "configs/train.yaml", "dolp-input-pim-zero"))
+        args = parse_args([*defaults, *required])
         self.assertTrue(args.zero_dolp and args.separate_encoders and args.random_crop)
         self.assertEqual((args.architecture, args.epochs, args.crop_size), ("input-pim", 20, [384, 512]))
         self.assertIn("zero", str(args.output))

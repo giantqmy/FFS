@@ -406,7 +406,7 @@ def to_yamlable(value):
     return str(value)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rgb-dir", type=Path, default=DEFAULT_RGB)
     parser.add_argument("--nir-dir", type=Path, default=DEFAULT_NIR)
@@ -446,7 +446,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--check-data-only", action="store_true")
     parser.add_argument("--sparse-lidar-validation", action="store_true", help="Report depth metrics against --sparse-gt-dir")
     parser.add_argument("--require-independent-sparse-gt", action="store_true", help="Require independent sparse LiDAR labels for validation")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0:
         parser.error("epochs and batch-size must be >= 1; lr must be positive")
     if args.feature_lr is not None and args.feature_lr <= 0:
@@ -460,10 +460,11 @@ def parse_args() -> argparse.Namespace:
 
 def main(
     *,
+    argv: list[str] | None = None,
     sparse_lidar_validation: bool | None = None,
     require_independent_sparse_gt: bool | None = None,
 ) -> None:
-    args = parse_args()
+    args = parse_args(argv)
     if sparse_lidar_validation is not None:
         args.sparse_lidar_validation = sparse_lidar_validation
     if require_independent_sparse_gt is not None:

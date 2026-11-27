@@ -102,11 +102,13 @@ class LocalDepthTests(unittest.TestCase):
             local_lidar_depth_loss([pred], depth, radius=0, **options())
 
     def test_training_and_validation_integration_and_entry_defaults(self):
-        from finetune_rgb_nir_dolp_input_pim_zero_local_depth_crop import DEFAULTS
+        from train import _config_tokens, load_profile
         from finetune_rgb_nir_pseudo_disp_pim_dolp import parse_args, run_phase, build_optimizer
         from core.input_fusion_ffs import FastFoundationStereoInputPIM
         from test_dolp_input_fusion import TinyStereo
-        args = parse_args([*DEFAULTS, '--rgb-dolp-dir','left','--nir-dolp-dir','right','--pseudo-root','pseudo'])
+        defaults = _config_tokens(load_profile(ROOT / 'configs/train.yaml', 'dolp-input-pim-zero-local-depth'))
+        args = parse_args([*defaults, '--rgb-dolp-dir', 'left', '--nir-dolp-dir', 'right',
+                           '--pseudo-root', 'pseudo'])
         self.assertEqual((args.lidar_loss_type, args.lidar_radius, args.lidar_loss_weight),
                          ('local-depth', 5, 0.02))
         self.assertTrue(args.zero_dolp and args.separate_encoders)

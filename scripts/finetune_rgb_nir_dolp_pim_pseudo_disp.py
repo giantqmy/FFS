@@ -194,8 +194,8 @@ def save_manifest(
             stream.write(f"{key}\t" + "\t".join(str(path.resolve()) for path in paths) + "\n")
 
 
-def main(*, train_pim_only: bool | None = None) -> None:
-    args = parse_args()
+def main(*, argv: list[str] | None = None, train_pim_only: bool | None = None) -> None:
+    args = parse_args(argv)
     train_pim_only = args.train_pim_only if train_pim_only is None else train_pim_only
     seed_everything(args.seed)
     metadata = read_pseudo_metadata(args.pseudo_root)

@@ -1,0 +1,183 @@
+# 统一训练配置。复制为 train.local.yaml 后编辑 defaults 区，数据路径只需维护一处。
+# 启动：python scripts/train.py --config configs/train.local.yaml --profile <名称>
+
+defaults: &defaults
+  rgb_dir: /path/to/RGBS0
+  nir_dir: /path/to/NIRS0
+  calibration_file: demo_data/rgb_nir_stereo_calibration.json
+  model: weights/23-36-37/model_best_bp2_serialize.pth
+  batch_size: 1
+  workers: 0
+  lr: 1.0e-5
+  weight_decay: 1.0e-5
+  valid_iters: 22
+  max_disp: 192
+  gpu: 0
+
+pseudo_defaults: &pseudo_defaults
+  <<: *defaults
+  pseudo_root: /path/to/pseudo_labels
+  sparse_gt_dir: /path/to/raw_left_sparse_depth_u16
+
+# DoLP 相关 profile 共享同一组偏振路径，路径只需在此维护。
+dolp_defaults: &dolp_defaults
+  <<: *pseudo_defaults
+  rgb_dolp_dir: /path/to/RGBDOLP
+  nir_dolp_dir: /path/to/NIRDOLP
+
+profiles:
+  depth-dense:
+    <<: *defaults
+    trainer: depth
+    depth_dir: /path/to/depth
+    output: runs/depth-dense
+    epochs: 20
+
+  depth-sparse:
+    <<: *defaults
+    trainer: depth
+    depth_dir: /path/to/sparse_depth
+    depth_suffix: _depth_gt_sparse_u16.png
+    sparse_depth: true
+    output: runs/depth-sparse
+    epochs: 20
+
+  pseudo:
+    <<: *pseudo_defaults
+    trainer: pseudo
+    output: runs/pseudo
+    epochs: 20
+
+  dolp-pim:
+    <<: *dolp_defaults
+    trainer: dolp-pim
+    output: runs/dolp-pim
+    epochs: 5
+    train_pim_only: false
+
+  dolp-pim-only:
+    <<: *dolp_defaults
+    trainer: dolp-pim
+    output: runs/dolp-pim-only
+    epochs: 5
+    train_pim_only: true
+
+  # 通用架构 profile 可修改 architecture/DoLP/LiDAR/crop 参数作为自定义实验起点。
+  dolp-architecture:
+    <<: *dolp_defaults
+    trainer: dolp-architecture
+    architecture: single-scale
+    output: runs/dolp-architecture
+    epochs: 5
+    random_crop: true
+    crop_size: [384, 512]
+    crop_prob: 1.0
+    crop_max_attempts: 10
+    separate_encoders: false
+    zero_dolp: false
+    lidar_loss_weight: 0.0
+    lidar_loss_type: disparity
+    lidar_radius: 5
+    lidar_min_disp: 0.1
+
+  dolp-input-fusion:
+    <<: *dolp_defaults
+    trainer: dolp-architecture
+    architecture: input-fusion
+    separate_encoders: true
+    random_crop: true
+    crop_size: [384, 512]
+    output: runs/dolp-input-fusion
+    epochs: 20
+    workers: 4
+
+  dolp-input-pim:
+    <<: *dolp_defaults
+    trainer: dolp-architecture
+    architecture: input-pim
+    separate_encoders: true
+    random_crop: true
+    crop_size: [384, 512]
+    output: runs/dolp-input-pim
+    epochs: 20
+    workers: 4
+
+  dolp-input-pim-zero:
+    <<: *dolp_defaults
+    trainer: dolp-architecture
+    architecture: input-pim
+    zero_dolp: true
+    separate_encoders: true
+    random_crop: true
+    crop_size: [384, 512]
+    output: runs/dolp-input-pim-zero
+    epochs: 20
+    workers: 4
+
+  dolp-input-pim-lidar:
+    <<: *dolp_defaults
+    trainer: dolp-architecture
+    architecture: input-pim
+    separate_encoders: true
+    random_crop: true
+    crop_size: [384, 512]
+    lidar_loss_weight: 1.0
+    lidar_loss_type: disparity
+    output: runs/dolp-input-pim-lidar
+    epochs: 20
+    workers: 4
+
+  dolp-input-pim-zero-lidar:
+    <<: *dolp_defaults
+    trainer: dolp-architecture
+    architecture: input-pim
+    zero_dolp: true
+    separate_encoders: true
+    random_crop: true
+    crop_size: [384, 512]
+    lidar_loss_weight: 1.0
+    lidar_loss_type: disparity
+    output: runs/dolp-input-pim-zero-lidar
+    epochs: 20
+    workers: 4
+
+  dolp-input-pim-local-depth:
+    <<: *dolp_defaults
+    trainer: dolp-architecture
+    architecture: input-pim
+    separate_encoders: true
+    random_crop: true
+    crop_size: [384, 512]
+    lidar_loss_weight: 0.02
+    lidar_loss_type: local-depth
+    lidar_radius: 5
+    lidar_min_disp: 0.1
+    output: runs/dolp-input-pim-local-depth
+    epochs: 20
+    workers: 4
+
+  dolp-input-pim-zero-local-depth:
+    <<: *dolp_defaults
+    trainer: dolp-architecture
+    architecture: input-pim
+    zero_dolp: true
+    separate_encoders: true
+    random_crop: true
+    crop_size: [384, 512]
+    lidar_loss_weight: 0.02
+    lidar_loss_type: local-depth
+    lidar_radius: 5
+    lidar_min_disp: 0.1
+    output: runs/dolp-input-pim-zero-local-depth
+    epochs: 20
+    workers: 4
+
+  rgb-nir-lidar-disparity:
+    <<: *pseudo_defaults
+    trainer: pseudo
+    separate_encoders: true
+    random_crop: true
+    crop_size: [384, 512]
+    lidar_loss_weight: 1.0
+    output: runs/rgb-nir-lidar-disparity
+    epochs: 20

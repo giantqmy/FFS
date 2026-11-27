@@ -158,10 +158,11 @@ class SparseLiDARLossTests(unittest.TestCase):
         from finetune_rgb_nir_pseudo_disp_pim_dolp import parse_args, run_phase
         from test_dolp_input_fusion import TinyStereo
         from core.input_fusion_ffs import FastFoundationStereoInputPIM
-        from finetune_rgb_nir_dolp_input_pim_zero_lidar_crop import DEFAULTS
+        from train import _config_tokens, load_profile
 
         required = ['--rgb-dolp-dir','left','--nir-dolp-dir','right','--pseudo-root','pseudo']
-        args = parse_args([*DEFAULTS, *required])
+        defaults = _config_tokens(load_profile(ROOT / "configs/train.yaml", "dolp-input-pim-zero-lidar"))
+        args = parse_args([*defaults, *required])
         self.assertEqual(args.lidar_loss_weight, 1.)
         self.assertTrue(args.zero_dolp and args.separate_encoders)
         self.assertEqual(args.epochs, 20)
@@ -185,12 +186,13 @@ class SparseLiDARLossTests(unittest.TestCase):
 
     def test_real_and_zero_dolp_lidar_entries_match_except_for_zeroing(self):
         from finetune_rgb_nir_pseudo_disp_pim_dolp import parse_args
-        from finetune_rgb_nir_dolp_input_pim_lidar_crop import DEFAULTS as REAL_DEFAULTS
-        from finetune_rgb_nir_dolp_input_pim_zero_lidar_crop import DEFAULTS as ZERO_DEFAULTS
+        from train import _config_tokens, load_profile
 
         required = ['--rgb-dolp-dir', 'left', '--nir-dolp-dir', 'right', '--pseudo-root', 'pseudo']
-        real = parse_args([*REAL_DEFAULTS, *required])
-        zero = parse_args([*ZERO_DEFAULTS, *required])
+        real_defaults = _config_tokens(load_profile(ROOT / "configs/train.yaml", "dolp-input-pim-lidar"))
+        zero_defaults = _config_tokens(load_profile(ROOT / "configs/train.yaml", "dolp-input-pim-zero-lidar"))
+        real = parse_args([*real_defaults, *required])
+        zero = parse_args([*zero_defaults, *required])
 
         self.assertEqual(real.architecture, zero.architecture)
         self.assertEqual(real.separate_encoders, zero.separate_encoders)
@@ -205,9 +207,10 @@ class SparseLiDARLossTests(unittest.TestCase):
 
     def test_rgb_nir_only_lidar_entry_uses_matched_supervision_without_polar_inputs(self):
         from finetune_rgb_nir_pseudo_disp import parse_args
-        from finetune_rgb_nir_lidar_disp_crop import DEFAULTS
+        from train import _config_tokens, load_profile
 
-        args = parse_args([*DEFAULTS, '--pseudo-root', 'pseudo'])
+        defaults = _config_tokens(load_profile(ROOT / 'configs/train.yaml', 'rgb-nir-lidar-disparity'))
+        args = parse_args([*defaults, '--pseudo-root', 'pseudo'])
         self.assertTrue(args.separate_encoders and args.random_crop)
         self.assertEqual(args.crop_size, [384, 512])
         self.assertEqual(args.epochs, 20)

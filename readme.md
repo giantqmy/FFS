@@ -1,218 +1,243 @@
-# Fast-FoundationStereo: Real-Time Zero-Shot Stereo Matching
+# Fast-FoundationStereo（RGB/NIR 深度微调版）
 
-This is the official implementation of our paper accepted to CVPR 2026
+这是 Fast-FoundationStereo（FFS）项目及本仓库 RGB/NIR、偏振输入微调实验的使用说明。上游论文、预训练模型和常规推理功能请参考 [上游项目](https://github.com/NVlabs/Fast-FoundationStereo)；本仓库额外提供的数据读取、伪视差监督、稀疏 LiDAR 监督和偏振融合训练代码。
 
-[[Website]](https://nvlabs.github.io/Fast-FoundationStereo/) [[Paper]](https://arxiv.org/abs/2512.11130) [[Video]](https://www.youtube.com/watch?v=2BUYZojCzXE)
+仓库将训练配置集中在 [`configs/train.yaml`](configs/train.yaml)，统一通过 `scripts/train.py` 启动。过去每种参数组合单独维护的训练包装器已经移除；底层训练器仍保留，按监督和数据流程划分，而不是按实验参数复制代码。
 
-Authors: [Bowen Wen](https://wenbowen123.github.io/), [Shaurya Dewan](https://www.linkedin.com/in/shaurya-dewan-1b07231a2), [Stan Birchfield](https://research.nvidia.com/person/stan-birchfield)
+## 1. 环境准备
 
+建议使用项目原有的 Docker 环境，或 Python 3.12、PyTorch 2.6 与 CUDA 12.4：
 
-# Abstract
-Stereo foundation models achieve strong zero-shot generalization but remain computationally prohibitive for real-time applications. Efficient stereo architectures, on the other hand, sacrifice robustness for speed and require costly per-domain fine-tuning. To bridge this gap, we present Fast-FoundationStereo, a family of architectures that achieve, for the first time, strong zero-shot generalization at real-time frame rate. We employ a divide-and-conquer acceleration strategy with three components: (1) knowledge distillation to compress the hybrid backbone into a single efficient student; (2) blockwise neural architecture search for automatically discovering optimal cost filtering designs under latency budgets, reducing search complexity exponentially; and (3) structured pruning for eliminating redundancy in the iterative refinement module. Furthermore, we introduce an automatic pseudo-labeling pipeline used to curate 1.4M in-the-wild stereo pairs to supplement synthetic training data and facilitate knowledge distillation. The resulting model can run over 10× faster than FoundationStereo while closely matching its zero-shot accuracy, thus establishing a new state-of-the-art among real-time methods.
-
- [NOTE] This model is designed for real-time applications. For offline computation for the best accuracy, please checkout our earlier work [FoundationStereo](https://github.com/NVlabs/FoundationStereo).
-
-
-
-<p align="center">
-  <img src="assets/intro.jpg" width="100%"/>
-</p>
-
-<td align="center">
-  <img src="assets/intro_c.webp" width="60%"/>
-</td>
-<td align="center">
-  <img src="assets/bp2_vs_runtime.jpg" width="60%"/>
-</td>
-
-
-# Environment setup
-- Option 1: Docker
 ```bash
-docker build --network host -t ffs -f docker/dockerfile .
-bash docker/run_container.sh
-```
-
-- Option 2: pip
-```bash
-conda create -n ffs python=3.12 && conda activate ffs
+conda create -n ffs python=3.12
+conda activate ffs
 pip install torch==2.6.0 torchvision==0.21.0 xformers --index-url https://download.pytorch.org/whl/cu124
 pip install -r requirements.txt
 ```
 
+请先下载 FFS 研究权重，默认配置引用：
 
-# Weights and Trade-off
-**Commercial use:** Download [C-Fast-FoundationStereo](https://huggingface.co/nvidia/c-fast-foundationstereo) under the [NVIDIA Open Model Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-agreement/). For commercially licensed training and inference code, see [NVIDIA TAO Toolkit](https://docs.nvidia.com/tao/tao-toolkit/latest/text/cv_finetuning/pytorch/depth_estimation/fast_foundation_stereo.html). 
-
-**Research checkpoints:** Download from [Google Drive](https://drive.google.com/drive/folders/1HuTt7UIp7gQsMiDvJwVuWmKpvFzIIMap?usp=drive_link) and put under the folder `weights/` (e.g. `./weights/23-36-37`). Below table compares the differences among some representative models of varying sizes from our trained family. They are sorted from slowest to fastest, with accuracy descending, where runtime is profiled on GPU 3090, image size 640x480.
-
-To trade-off speed and accuracy, there are two options:
-1) Try with different checkpoints.
-2) Tune the config flags (see explanations in the "Run demo" section below).
-
-| Checkpoint     | valid_iters | Runtime-Pytorch (ms) | Runtime-TRT (ms) | Peak Memory (MB) |
-|---------------|-------------|-------------|-----------------|-----------------|
-| `23-36-37`    | 8           | 49.4        | 23.4            | 653             |
-| `23-36-37`    | 4           | 41.1        | 18.4            | 653             |
-| `20-26-39`    | 8           | 43.6        | 19.4            | 651             |
-| `20-26-39`    | 4           | 37.5        | 16.4            | 651             |
-| `20-30-48`    | 8           | 38.4        | 16.6            | 646             |
-| `20-30-48`    | 4           | 29.3        | 14.0            | 646             |
-
-# Run demo
+```text
+weights/23-36-37/model_best_bp2_serialize.pth
 ```
-python scripts/run_demo.py --model_dir weights/23-36-37/model_best_bp2_serialize.pth --left_file demo_data/left.png --right_file demo_data/right.png --intrinsic_file demo_data/K.txt --out_dir output/ --remove_invisible 0 --denoise_cloud 1  --scale 1 --get_pc 1 --valid_iters 8 --max_disp 192 --zfar 100
-```
-| Flag                        | Meaning                                                                |
-|-----------------------------|------------------------------------------------------------------------|
-| `--model_dir`               | Path to the trained weights/model file                                 |
-| `--left_file`               | Path to the left image file                                            |
-| `--right_file`              | Path to the right image file                                           |
-| `--intrinsic_file`          | Path to the camera intrinsic matrix and baseline file                  |
-| `--out_dir`                 | Output directory for saving results                                    |
-| `--remove_invisible`        | Whether to ignore non-overlapping region's depth (0: no, 1: yes)      |
-| `--denoise_cloud`           | Whether to apply denoising to the point cloud (0: no, 1: yes)          |
-| `--scale`                   | Image scaling factor                                                   |
-| `--get_pc`                  | Obtain point cloud output (0: no, 1: yes)                              |
-| `--valid_iters`             | Number of refinement updates during forward pass                       |
-| `--max_disp`                | Maximum disparity for volume encoding, 192 should be enough, unless you need to sense very near objects (e.g. <0.1m). Increasing it runs slower and uses more memory. |
-| `--zfar`                    | Maximum depth to include in point cloud                                |
 
-Refer to `scripts/run_demo.py` for comprehensive list of flags.
+数据、标定文件、伪标签和权重都由配置指定；不需要使用者修改训练器源码。所有相对路径均相对于启动命令所在的当前目录，建议在仓库根目录运行命令。
 
-**Tips:**
-- The input left and right images should be rectified and undistorted, which means there should not be fisheye kind of lens distortion and the epipolar lines are horizontal between the left/right images. If you obtain images from stereo cameras such as Zed, they usually have handled this for you.
-- Do not swap left and right image. The left image should really be obtained from the left-side camera (objects will appear righter in the image).
-- We recommend to use PNG files with no lossy compression
-- Our method works best on stereo RGB images. However, we have also tested it on monochrome or IR stereo images (e.g. from RealSense D4XX series) and it works well too.
-- To get point cloud for your own data, you need to specify the intrinsics. In the intrinsic file in args, 1st line is the flattened 1x9 intrinsic matrix, 2nd line is the baseline (distance) between the left and right camera, unit in meters.
-- The model performs better for image width size <1000. You can run with smaller scale, e.g. `--scale 0.5` to downsize input image, then upsize the output depth to your need with nearest neighbor interpolation.
-- For faster inference, you can reduce the input image resolution by e.g. `--scale 0.5`, and reduce refine iterations by e.g. `--valid_iters 4`.
-- Note that the 1st time running is slower due to compilation, use a while loop after warm up for live running.
+## 2. 统一启动方式
 
-Expect to see results like below:
-- Disparity/Depth:
-  <p align="center">
-    <img src="assets/disp_vis.png" alt="Disparity Visualization" width="100%">
-  </p>
-
-- Point cloud:
-  <p align="center">
-    <img src="assets/pcl_vis.png" alt="Point Cloud Visualization" width="100%">
-  </p>
-
-
-# ONNX/TRT
-For TRT, we recommend first setup env in docker.
-
-## Single ONNX
-
-Export the full model as a single ONNX file. This replaces the Triton GWC kernel with ONNX-compatible ops so no intermediate engine split is needed.
+先查看全部参数与可用配置：
 
 ```bash
-python scripts/make_single_onnx.py --model_dir weights/23-36-37/model_best_bp2_serialize.pth --save_path output/ --height 480 --width 640 --valid_iters 8 --max_disp 192
+python scripts/train.py --help
 ```
 
-| Flag              | Meaning                                                                  |
-|-------------------|--------------------------------------------------------------------------|
-| `--model_dir`     | Path to the trained weights/model file                                   |
-| `--save_path`     | Directory to save the ONNX model and config                              |
-| `--height`        | Input image height, must be divisible by 32. Reduce for faster speed.    |
-| `--width`         | Input image width, must be divisible by 32. Reduce for faster speed.     |
-| `--valid_iters`   | Number of refinement updates during forward pass, reduce for faster speed, but may drop quality |
-| `--max_disp`      | Maximum disparity for volume encoding, 192 should be enough, unless you need to sense very near objects (e.g. <0.1m). Increasing it runs slower and uses more memory. |
-| `--onnx_name`     | Base name for the saved ONNX file (default: `fast_foundationstereo`)     |
-
-Then convert to a single TRT engine:
-```bash
-trtexec --onnx=output/fast_foundationstereo.onnx --saveEngine=output/fast_foundationstereo.engine --fp16
-```
-
-To run inference with the single ONNX or TRT engine:
-```bash
-python scripts/run_demo_single_trt.py --model_dir output/ --left_file demo_data/left.png --right_file demo_data/right.png --intrinsic_file demo_data/K.txt --out_dir output_demo/ --get_pc 1 --remove_invisible 0 --denoise_cloud 1 --zfar 100
-```
-
-The script auto-detects `.engine` or `.onnx` files in `--model_dir`. To use a specific file, pass `--model_file` directly.
-
-| Flag                  | Meaning                                                                  |
-|-----------------------|--------------------------------------------------------------------------|
-| `--model_dir`         | Directory containing the .onnx/.engine file and its .yaml config         |
-| `--model_file`        | Explicit path to .onnx or .engine file (overrides auto-search)           |
-| `--left_file`         | Path to the left image file                                              |
-| `--right_file`        | Path to the right image file                                             |
-| `--intrinsic_file`    | Path to the camera intrinsic matrix and baseline file                    |
-| `--out_dir`           | Output directory for saving results                                      |
-| `--remove_invisible`  | Whether to ignore non-overlapping region's depth (0: no, 1: yes)         |
-| `--denoise_cloud`     | Whether to apply denoising to the point cloud (0: no, 1: yes)            |
-| `--get_pc`            | Obtain point cloud output (0: no, 1: yes)                                |
-| `--zfar`              | Maximum depth (m) to include in point cloud                              |
-
-**Note:** The single ONNX model expects **pre-normalized** float32 inputs (ImageNet normalization stripped). The inference script handles this automatically. If integrating into your own pipeline, apply normalization beforehand:
-```
-normalized = (pixel - mean) / std
-mean = [123.675, 116.28, 103.53]
-std  = [ 58.395, 57.12, 57.375]
-```
-
-## Two-stage ONNX
-
-The original export splits the model into two ONNX files around the Triton GWC kernel, which runs as an intermediate step between the two TRT engines.
+指定配置文件和 profile 启动：
 
 ```bash
-python scripts/make_onnx.py --model_dir weights/23-36-37/model_best_bp2_serialize.pth --save_path output/ --height 448 --width 640 --valid_iters 8 --max_disp 192
+python scripts/train.py --config configs/train.yaml --profile pseudo
 ```
 
-| Flag              | Meaning                                                                  |
-|-------------------|--------------------------------------------------------------------------|
-| `--model_dir`     | Path to the trained weights/model file                                   |
-| `--save_path`     | Directory to save ONNX outputs and zip file                             |
-| `--height`        | Input image height, better to be divisible by 32. Reduce image size can increase speed.                                          |
-| `--width`         | Input image width,  better to be divisible by 32. Reduce image size can increase speed.                                     |
-| `--valid_iters`   | Number of updates during forward pass, reduce it for faster speed, but may drop quality                                    |
-| `--max_disp`      | Maximum disparity for volume encoding, 192 should be enough, unless you need to sense very near objects (e.g. <0.1m). Increasing it runs slower and uses more memory.                                    |
+建议先复制模板，创建个人配置，避免直接改动仓库内的默认模板：
 
-Refer to `scripts/make_onnx.py` for a comprehensive list of available flags.
-
-Then convert from ONNX to TRT:
 ```bash
-trtexec --onnx=output/feature_runner.onnx --saveEngine=output/feature_runner.engine --fp16  --useCudaGraph
-trtexec --onnx=output/post_runner.onnx --saveEngine=output/post_runner.engine --fp16  --useCudaGraph
+cp configs/train.yaml configs/train.local.yaml
 ```
 
-To use the two-stage TRT for inference:
+在 `configs/train.local.yaml` 里选择一个 profile，修改其中的数据目录、标定文件、预训练模型、GPU 编号、训练轮数和输出目录，再运行：
+
 ```bash
-python scripts/run_demo_tensorrt.py --onnx_dir output/ --left_file demo_data/left.png --right_file demo_data/right.png --intrinsic_file demo_data/K.txt --out_dir output/ --remove_invisible 0 --denoise_cloud 1  --get_pc 1 --zfar 100
+python scripts/train.py --config configs/train.local.yaml --profile dolp-input-pim
 ```
 
-# Internet-Scale Pseudo-Labeling
-Real-world data offers greater diversity and realism than synthetic data. However, obtaining real stereo images with ground-truth metric depth annotation is notoriously difficult. To address this challenge, we propose an automatic data curation pipeline to generate pseudo-labels on internet-scale stereo images from [Stereo4D](https://stereo4d.github.io/) dataset. **Top:** Pseudo-labeling pipeline on in-the-wild internet stereo data. **Bottom:** Visualization of our generated pseudo-labels.
+CLI 参数会覆盖 YAML 中的同名配置，适合临时改少量选项：
 
-<p align="center">
-  <img src="assets/stereo4d.jpg" width="50%">
-</p>
-
-Below are visualizations of the intermediate results in our pseudo-labeling process. In the rightmost column, green checkmark or red cross denotes whether samples are kept for training or not, based on the percentage of positive pixels in the consistency mask. Our data curation process can automatically discover failures on noisy internet data such as images containing subtitle (bottom), mosaic (2nd last row) and overly challenging samples that are unsuitable for training (top). The final pseudo-labels can also correct erroneous predictions from FoundationStereo on sky regions (5th row).
-
-<p align="center">
-  <img src="assets/stereo4d_labeling.jpg" width="100%">
-</p>
-
-
-The dataset is available at HuggingFace: https://huggingface.co/datasets/nvidia/ffs_stereo4d
-
-# Citation
-```bibtex
-@article{wen2026fastfoundationstereo,
-  title={{Fast-FoundationStereo}: Real-Time Zero-Shot Stereo Matching},
-  author={Bowen Wen and Shaurya Dewan and Stan Birchfield},
-  journal={CVPR},
-  year={2026}
-}
+```bash
+python scripts/train.py --config configs/train.local.yaml --profile pseudo --epochs 2 --check-data-only
 ```
 
-# Contact
-Please contact [Bowen Wen](https://wenbowen123.github.io/) (bowenw@nvidia.com) for questions and commercial inquiries.
+布尔型配置如果在 YAML 中为 `true`，可用 `--no-参数名` 临时关闭，例如：
 
-# Acknowledgement
-We would like to thank Xutong Ren, Karsten Patzwaldt, Yonggan Fu, Saurav Muralidharan, Han Cai, Pavlo Molchanov, Yu Wang, Varun Praveen, Joseph Aribido and Jun Gao for their insightful early discussions for this project. We would also like to thank NVIDIA Isaac and TAO teams for their engineering support and valuable discussions. Thanks to the authors of [FoundationStereo](https://github.com/NVlabs/FoundationStereo), [Selective-IGEV](https://github.com/Windsrain/Selective-Stereo), [Stereo4D](https://github.com/Stereo4d/stereo4d-code) and [RAFT-Stereo](https://github.com/princeton-vl/RAFT-Stereo) for their code release. Finally, thanks to CVPR reviewers and AC for their appreciation of this work and constructive feedback.
+```bash
+python scripts/train.py --config configs/train.local.yaml --profile dolp-input-pim-zero --no-zero-dolp
+```
+
+参数名使用训练器原有的命令行格式，例如 YAML `crop_size: [384, 512]` 对应命令行 `--crop-size 384 512`。配置中 `trainer` 用来选取训练流程，不需要手工填写命令行。
+
+## 3. 选择训练配置
+
+模板包含以下预设。运行时的必需路径都应按自己的数据实际位置修改；以 `/path/to/...` 开头的值是占位路径。
+
+| Profile | 训练内容 | 关键差异 |
+|---|---|---|
+| `depth-dense` | RGB/NIR 稠密深度监督 | 使用 `_depth_dense_u16.png` 深度图 |
+| `depth-sparse` | RGB/NIR 稀疏深度监督 | `sparse_depth: true`，只在非零深度位置计算监督 |
+| `pseudo` | RGB/NIR 伪视差监督 | 可选独立 RGB/NIR 编码器、随机裁剪和 LiDAR 视差辅助监督 |
+| `dolp-pim` | 基础 DoLP-PIM 伪视差训练 | `train_pim_only: true` 时冻结 FFS 主干、只训练融合模块 |
+| `dolp-architecture` | 通用 DoLP/偏振架构训练 | 通过 `architecture` 选择架构，并可组合裁剪与 LiDAR 损失 |
+| `dolp-input-fusion` | 浅层 DoLP 图像级融合 | 独立 RGB/NIR 编码器、同步随机裁剪 |
+| `dolp-input-pim` | 浅层 DoLP-PIM 输入融合 | 真实 DoLP 输入、独立编码器、默认 384×512 裁剪 |
+| `dolp-input-pim-zero` | 零 DoLP 对照实验 | `zero_dolp: true`，其他网络设置与 PIM 相同 |
+| `dolp-input-pim-lidar` | DoLP-PIM 加 LiDAR 视差监督 | 真实 DoLP，LiDAR 点处以可靠 LiDAR 视差替代伪标签监督 |
+| `dolp-input-pim-zero-lidar` | 零 DoLP 加 LiDAR 视差监督 | 零 DoLP 对照，启用同类 LiDAR 视差损失 |
+| `dolp-input-pim-local-depth` | PIM 加邻域 LiDAR 深度损失 | 零 DoLP；原伪视差损失之外增加局部 metric-depth L1 |
+| `dolp-input-pim-zero-local-depth` | 零 DoLP 局部深度实验 | `lidar_loss_type: local-depth`，默认权重 0.02、半径 5 |
+| `rgb-nir-lidar-disparity` | RGB/NIR 伪视差与 LiDAR 视差联合监督 | 不使用偏振输入；LiDAR 点替代伪标签监督 |
+| `dolp-pim-only` | 只训练 DoLP-PIM 模块 | 冻结基础 FFS 参数 |
+
+`dolp-architecture` 支持：
+
+- `single-scale`：单尺度 DoLP PIM。
+- `multiscale`、`multiscale-identity`、`multiscale-unit-range`：多尺度融合变体。
+- `polar`：DoLP 与 AoLP 联合输入，需要提供 RGB/NIR AoLP 目录。
+- `dual-cost`：强度和偏振分开的代价体，也需要 AoLP 目录。
+- `input-fusion`：浅层卷积输入融合。
+- `input-pim`：浅层小波 PIM 输入融合。
+
+每个 profile 都只是统一训练器的参数集合。可以在其基础上修改 `architecture`、`zero_dolp`、`separate_encoders`、`random_crop`、`crop_size`、`lidar_loss_weight` 等字段，不必再新建训练 Python 文件。需要长期复用的实验可以在 `profiles` 下复制一份配置并起一个易懂的名字。
+
+## 4. 数据与标定要求
+
+### RGB/NIR 和标定
+
+RGB 文件按 `_S0_rgb.png` 后缀索引，NIR 文件按 `_S0_nir.png` 索引；文件名前缀必须对应相同的时间戳键。读取后根据标定文件进行双目矫正，因此输入可以是已去畸变图像或按训练器约定的原始图像，务必保证标定与数据相符。
+
+标定文件默认是 `demo_data/rgb_nir_stereo_calibration.json`，其图像尺寸、左右内参、畸变、相对旋转平移用于矫正和深度/视差转换。RGB、NIR、标签尺寸必须与标定尺寸相符。
+
+### 深度监督
+
+深度训练读取 16-bit PNG，按米×256 编码转换为米。默认稠密文件后缀为 `_depth_dense_u16.png`；稀疏深度配置会索引目录里的稀疏深度 PNG，非零点参与监督。也可以用 `depth_suffix` 显式指定标签后缀。
+
+若希望仅用独立稀疏 LiDAR 做验证指标，可设置 `sparse_gt_dir`；启用 `sparse_lidar_validation` 时，验证标签必须与训练标签来源隔离。配置中的 `sparse_gt_suffix` 默认是 `_depth_gt_sparse_u16.png`。
+
+### 伪视差监督
+
+`pseudo_root` 目录结构必须为：
+
+```text
+pseudo_labels/
+├── metadata.json
+├── disparity_left_npy/
+│   └── <时间戳>_disp_left_px.npy
+└── valid_mask/
+    └── <时间戳>_valid_mask.png
+```
+
+视差数组必须是在左图矫正网格上的像素视差，掩码与视差尺寸一致。`metadata.json` 需包含矫正几何信息；程序会核验它与相机标定的一致性。伪标签不应再次矫正。伪视差训练配置还需要 `sparse_gt_dir`，用于独立验证或可选的训练 LiDAR 监督；开启 LiDAR loss 时，训练/验证样本按 split 隔离。
+
+### DoLP/AoLP
+
+DoLP 文件名需与 RGB/NIR 时间戳匹配。基础 PIM 数据集约定 RGB DoLP 后缀 `_dolp_rgb.png` 或 `_dolp_color_rgb.png`，NIR DoLP 后缀 `_dolp_nir.png`。通用架构训练会从数据目录中匹配对应 DoLP 图像。`polar` 和 `dual-cost` 还要求 `rgb_aolp_dir`、`nir_aolp_dir` 并采用对应 `_aolp_rgb.png`、`_aolp_nir.png` 后缀。
+
+## 5. 常用配置示例
+
+### PIM 随机裁剪微调
+
+修改 `dolp-input-pim` 中的路径后：
+
+```bash
+python scripts/train.py --config configs/train.local.yaml --profile dolp-input-pim --check-data-only
+python scripts/train.py --config configs/train.local.yaml --profile dolp-input-pim
+```
+
+### 训练时使用 LiDAR 视差损失
+
+对通用 DoLP 架构，可复制 `dolp-architecture` profile 并设置：
+
+```yaml
+architecture: input-pim
+separate_encoders: true
+random_crop: true
+crop_size: [384, 512]
+lidar_loss_weight: 1.0
+lidar_loss_type: disparity
+```
+
+LiDAR 深度先矫正到左相机网格，再转换成视差。`disparity` 类型在 LiDAR 有效点处使用 LiDAR 目标并从伪标签有效掩码中排除重叠点。设 `lidar_loss_weight: 0` 则关闭训练 LiDAR 项。
+
+### 加入局部 metric-depth 监督
+
+```yaml
+architecture: input-pim
+lidar_loss_type: local-depth
+lidar_loss_weight: 0.02
+lidar_radius: 5
+lidar_min_disp: 0.1
+```
+
+半径 5 对应 11×11 的邻域窗口。该损失与原伪视差项相加，不会删除重叠位置的伪标签损失。邻域可能跨越物体边界，请根据任务选择适当半径和权重。
+
+### 使用 AoLP 输入
+
+选择 `architecture: polar` 或 `dual-cost`，并在配置中增加：
+
+```yaml
+rgb_aolp_dir: /data/RGB_AOLP
+nir_aolp_dir: /data/NIR_AOLP
+```
+
+## 6. 训练、续训与输出
+
+训练开始前建议加 `--check-data-only`。程序会检查可匹配样本、标定几何、训练/验证拆分和有效监督像素；出现路径、尺寸或时间戳不匹配时，应先修正数据或配置。
+
+默认训练输出包括：
+
+- `best_model.pt`：根据对应训练器的验证目标选出的最佳模型。
+- `latest.pt`：最近一次训练检查点，可用于续训。
+- `config.yaml`：本次训练参数记录。
+- `train.txt`、`val.txt`：固定训练/验证样本清单。
+- `history.json`：每个 epoch 的训练损失和验证指标。
+
+续训时使用同一训练器和相同目标配置，设置 YAML `resume` 字段或在命令行加 `--resume`：
+
+```bash
+python scripts/train.py --config configs/train.local.yaml --profile dolp-input-pim --resume runs/dolp-input-pim/latest.pt --epochs 30
+```
+
+对于需要严格对照的多组实验，可把后续配置的 `baseline_run` 指向基准实验输出目录，以复用其 `train.txt` 和 `val.txt` 拆分。续训检查点必须与当前架构、DoLP 模式和 LiDAR loss 设置兼容；损失目标不一致时不要复用检查点。
+
+## 7. 主要命令行参数
+
+参数按训练器能力不同而异，可用 `python scripts/train.py --config ... --profile ... --help`（或查看对应底层脚本的帮助）确认完整选项。常用配置项如下：
+
+| 参数 | 作用 |
+|---|---|
+| `rgb_dir`、`nir_dir` | RGB/NIR 图像目录 |
+| `depth_dir` | 深度监督标签目录 |
+| `pseudo_root` | 伪视差与有效掩码根目录 |
+| `rgb_dolp_dir`、`nir_dolp_dir` | 偏振 DoLP 图像目录 |
+| `rgb_aolp_dir`、`nir_aolp_dir` | AoLP 图像目录，仅偏振架构需要 |
+| `sparse_gt_dir` | 稀疏 LiDAR 深度目录，训练或验证时使用 |
+| `calibration_file` | 双目标定 JSON |
+| `model` | 初始化的 FFS 权重 |
+| `output`、`resume` | 输出目录与续训检查点 |
+| `epochs`、`batch_size`、`workers`、`lr` | 训练轮数、批量大小、数据线程和学习率 |
+| `architecture` | 通用偏振训练器使用的架构变体 |
+| `separate_encoders` | 为 RGB 与 NIR 使用独立强度编码器 |
+| `random_crop`、`crop_size` | 对训练图像、偏振输入和标签同步随机裁剪；验证保持整帧 |
+| `lidar_loss_weight`、`lidar_loss_type` | LiDAR 损失系数及 `disparity`/`local-depth` 类型 |
+| `baseline_run` | 复用另一训练运行保存的固定 train/val 时间戳列表 |
+| `limit` | 限制样本数，适合快速检查，不适合正式评估 |
+| `check_data_only` | 仅做数据和监督检查，不开始训练 |
+
+## 8. 目录中的训练代码
+
+| 文件 | 作用 |
+|---|---|
+| `scripts/train.py` | 统一配置入口与训练器路由 |
+| `configs/train.yaml` | 默认配置与实验 profile 模板 |
+| `scripts/finetune_rgb_nir_depth.py` | 深度图监督，包括稀疏/稠密深度 |
+| `scripts/finetune_rgb_nir_pseudo_disp.py` | RGB/NIR 伪视差及强度输入 LiDAR 监督 |
+| `scripts/finetune_rgb_nir_dolp_pim_pseudo_disp.py` | 基础 DoLP-PIM 训练和仅训练融合模块模式 |
+| `scripts/finetune_rgb_nir_pseudo_disp_pim_dolp.py` | 多种 DoLP、偏振、双代价体及输入融合架构 |
+| `scripts/pseudo_lidar_loss.py` | 稀疏 LiDAR 视差和局部深度辅助损失 |
+| `scripts/stereo_crop_augmentation.py` | 同步双目、偏振与监督标签裁剪 |
+
+旧的 `scripts/finetune_*` 实验启动包装器与根目录 `RUN_*.md` 已合并入 YAML profile 和本 README。已有命令应改为 `scripts/train.py --profile ...`；训练器自身的参数和检查点行为保持对应任务的语义。
+
+## 9. 结果推理
+
+训练出的 `best_model.pt` 可用于本仓库的 RGB/NIR 微调评估脚本。不同架构需要配套的 DoLP/AoLP 输入；零 DoLP 控制模型应在评估时也保持零 DoLP 设置。单目点云等常规 FFS 推理参数和 TensorRT 导出方式见上游 FFS README 及 `scripts/run_demo.py`、`scripts/make_onnx.py`。
+
+## 引用与许可
+
+本仓库的基础模型和项目许可请参见 [`LICENSE.txt`](LICENSE.txt) 与 [`model_card.md`](model_card.md)。使用 FFS 方法时请引用上游论文和项目页面中的 bibliographic information。
