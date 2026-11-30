@@ -21,17 +21,20 @@ LiDAR 深度损失只用于训练；网络输出仍为视差。输入图像需�
 pip install onnx onnxruntime
 ```
 
-从仓库根目录运行。以下是 **384×512、22 次迭代**的例子；把权重路径换成自己的实际文件，分辨率换成实际部署需要的尺寸：
+从仓库根目录运行。以下是 **宽 640 × 高 512、22 次迭代**的例子；把权重路径换成自己的实际文件，分辨率换成实际部署需要的尺寸：
 
 ```bash
 python scripts/make_rgb_nir_onnx.py \
   --checkpoint runs/dolp-zero-local-depth-lambda1/best_model.pt \
   --base-model weights/23-36-37/model_best_bp2_serialize.pth \
-  --output output/onnx/rgb_nir_384x512_iter22.onnx \
-  --height 384 --width 512 \
+  --output output/onnx/rgb_nir_640x512_iter22_opset16.onnx \
+  --height 512 --width 640 \
   --valid-iters 22 \
+  --opset 16 \
   --verify-ort
 ```
+
+默认使用 **opset 16**，以避开 TensorRT 8.5.2 不支持的 opset-17 `LayerNormalization` 节点。导出器会检查图中未保留该节点，并在 YAML 中记录实际 opset。需要新版本解析器时可显式指定 `--opset 17`；不能只改已有 ONNX 的版本号，必须重新导出。
 
 默认从 checkpoint 读取训练时迭代次数和 `max_disp`。`--valid-iters 8` 可以导出更快的模型，但与 22 次迭代的结果不完全相同，需要重新测精度。`--max-disp` 只允许与训练设置相同，避免修改代价体范围。
 
@@ -40,8 +43,8 @@ python scripts/make_rgb_nir_onnx.py \
 产生两个文件：
 
 ```text
-output/onnx/rgb_nir_384x512_iter22.onnx
-output/onnx/rgb_nir_384x512_iter22.yaml
+output/onnx/rgb_nir_640x512_iter22_opset16.onnx
+output/onnx/rgb_nir_640x512_iter22_opset16.yaml
 ```
 
 YAML 记录输入范围、形状、迭代次数、checkpoint 路径、矫正 alpha 与验证结果。
@@ -80,15 +83,15 @@ python3 -c "import tensorrt as trt; print(trt.__version__)"
 
 把 `.onnx` 与对应 `.yaml` 复制到 Orin。**在 Orin 本机构建 engine**，不要把桌面 GPU 上生成的普通 engine 直接搬过去。
 
-在支持以下参数的 TensorRT 版本上：
+TensorRT **8.5.2** 使用 `--buildOnly`，不要使用 `--skipInference`。下面命令在 Orin 执行；每行末尾反斜杠后不要加空格：
 
 ```bash
 /usr/src/tensorrt/bin/trtexec \
-  --onnx=rgb_nir_384x512_iter22.onnx \
-  --saveEngine=rgb_nir_384x512_iter22.fp16.engine \
+  --onnx=rgb_nir_640x512_iter22_opset16.onnx \
+  --saveEngine=rgb_nir_640x512_iter22_opset16.fp16.engine \
   --fp16 \
   --memPoolSize=workspace:2048 \
-  --skipInference
+  --buildOnly
 ```
 
 先以固定尺寸 FP16 为起点。构建时需要足够可用内存，workspace 2048 MiB 是示例而非保证；按板卡内存与 `trtexec --help` 调整。若报参数不支持，以板上 TensorRT 版本的帮助为准。旧版 TensorRT 对 ONNX 算子的支持也可能不同，解析器报错应保留完整日志。
@@ -97,7 +100,7 @@ python3 -c "import tensorrt as trt; print(trt.__version__)"
 
 ```bash
 /usr/src/tensorrt/bin/trtexec \
-  --loadEngine=rgb_nir_384x512_iter22.fp16.engine \
+  --loadEngine=rgb_nir_640x512_iter22_opset16.fp16.engine \
   --warmUp=1000 --duration=30
 ```
 
@@ -111,8 +114,8 @@ python3 -c "import tensorrt as trt; print(trt.__version__)"
 
 ```bash
 python scripts/run_rgb_nir_onnx.py \
-  --model output/onnx/rgb_nir_384x512_iter22.onnx \
-  --metadata output/onnx/rgb_nir_384x512_iter22.yaml \
+  --model output/onnx/rgb_nir_640x512_iter22_opset16.onnx \
+  --metadata output/onnx/rgb_nir_640x512_iter22_opset16.yaml \
   --left-rectified /data/left_rectified.png \
   --right-rectified /data/right_rectified.png \
   --output output/ort_pair
@@ -122,8 +125,8 @@ python scripts/run_rgb_nir_onnx.py \
 
 ```bash
 python scripts/run_rgb_nir_onnx.py \
-  --model rgb_nir_384x512_iter22.fp16.engine \
-  --metadata rgb_nir_384x512_iter22.yaml \
+  --model rgb_nir_640x512_iter22_opset16.fp16.engine \
+  --metadata rgb_nir_640x512_iter22_opset16.yaml \
   --left-rectified /data/left_rectified.png \
   --right-rectified /data/right_rectified.png \
   --output output/trt_pair

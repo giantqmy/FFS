@@ -11,7 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT))
 
-from make_rgb_nir_onnx import checkpoint_kind, load_finetuned, TwoImageFFS, validate_ort
+from make_rgb_nir_onnx import (
+    DEFAULT_OPSET, check_export_graph, checkpoint_kind, load_finetuned, TwoImageFFS, validate_ort,
+)
 from test_dolp_input_fusion import TinyStereo
 from core.input_fusion_ffs import FastFoundationStereoInputPIM
 from core.rgb_nir_separate_features import SeparateRGBNIRFeatures
@@ -60,12 +62,38 @@ class RGBNIRExportTests(unittest.TestCase):
                 if zero:
                     import onnx
                     output = Path(directory) / 'tiny.onnx'
-                    torch.onnx.export(wrapped, (left, right), str(output), opset_version=17,
+                    torch.onnx.export(wrapped, (left, right), str(output), opset_version=DEFAULT_OPSET,
                                       input_names=['left_rgb', 'right_nir'], output_names=['disparity'],
                                       dynamo=False)
                     onnx.checker.check_model(str(output))
                     result = validate_ort(output, (left, right), reference, 1e-4, 1e-4)
                     self.assertLess(result['max_abs_error_px'], 1e-3)
+
+    def test_layer_norm_decomposes_for_trt85_and_matches_pytorch(self):
+        import numpy as np
+        import onnxruntime as ort
+        model = nn.LayerNorm(8, eps=1e-6).eval()
+        with torch.no_grad():
+            model.weight.copy_(torch.linspace(0.5, 1.5, 8))
+            model.bias.copy_(torch.linspace(-0.2, 0.3, 8))
+        # Include constant and nearly constant features, where epsilon matters most.
+        values = torch.randn(2, 4, 8)
+        values[0, 0] = 2.0
+        values[0, 1] = 2.0 + torch.arange(8)*1e-5
+        with tempfile.TemporaryDirectory() as directory:
+            for opset in (16, 17):
+                path = Path(directory) / f'layer_norm_{opset}.onnx'
+                torch.onnx.export(model, values, str(path), opset_version=opset,
+                                  input_names=['features'], output_names=['normalized'], dynamo=False)
+                info = check_export_graph(path, opset)
+                self.assertEqual(info['layer_normalization_nodes'], 0 if opset == 16 else 1)
+                session = ort.InferenceSession(str(path), providers=['CPUExecutionProvider'])
+                for tensor in (values, torch.randn_like(values)):
+                    actual = session.run(None, {'features': tensor.numpy()})[0]
+                    with torch.no_grad():
+                        expected = model(tensor).numpy()
+                    np.testing.assert_allclose(actual, expected, atol=5e-4, rtol=1e-3)
+        self.assertEqual(DEFAULT_OPSET, 16)
 
     def test_preprocessing_matches_rgb_nir_channels_and_padding(self):
         import cv2

@@ -19,6 +19,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+# TensorRT 8.5 lacks the opset-17 LayerNormalization importer.
+DEFAULT_OPSET = 16
+
 
 def checkpoint_kind(state):
     """Only architectures whose trained inference needs no measured polarization."""
@@ -121,6 +124,32 @@ def validate_ort(path, inputs, expected, atol, rtol):
             'atol': atol, 'rtol': rtol}
 
 
+def check_export_graph(path, opset):
+    import onnx
+    onnx.checker.check_model(str(path))
+    model = onnx.load(str(path), load_external_data=False)
+    actual_opset = next(item.version for item in model.opset_import if item.domain in ('', 'ai.onnx'))
+    if actual_opset != opset:
+        raise RuntimeError(f'Expected ONNX opset {opset}, found {actual_opset}')
+
+    def count_layer_norm(nodes):
+        count = 0
+        for node in nodes:
+            count += node.op_type == 'LayerNormalization'
+            for attribute in node.attribute:
+                if attribute.type == onnx.AttributeProto.GRAPH:
+                    count += count_layer_norm(attribute.g.node)
+                elif attribute.type == onnx.AttributeProto.GRAPHS:
+                    count += sum(count_layer_norm(graph.node) for graph in attribute.graphs)
+        return count
+
+    layer_norms = count_layer_norm(model.graph.node)
+    layer_norms += sum(count_layer_norm(function.node) for function in model.functions)
+    if opset == 16 and layer_norms:
+        raise RuntimeError('Opset-16 graph still contains LayerNormalization; TensorRT 8.5 cannot import it')
+    return {'opset': actual_opset, 'layer_normalization_nodes': layer_norms}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', type=Path, required=True)
@@ -131,6 +160,8 @@ def main(argv=None):
     parser.add_argument('--width', type=int, required=True)
     parser.add_argument('--valid-iters', type=int, help='Default: checkpoint training setting')
     parser.add_argument('--max-disp', type=int, help='Must equal checkpoint training setting')
+    parser.add_argument('--opset', type=int, choices=(16, 17), default=DEFAULT_OPSET,
+                        help='Default 16 for TensorRT 8.5; 17 needs a compatible newer parser')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--verify-ort', action='store_true', help='Compare exported graph with FP32 PyTorch')
     parser.add_argument('--atol', type=float, default=1e-3)
@@ -167,13 +198,14 @@ def main(argv=None):
             patched = wrapper(*inputs)
             torch.testing.assert_close(patched, reference, atol=args.atol, rtol=args.rtol)
             print(f'Exporting {args.height}x{args.width} -> {args.output}', flush=True)
-            torch.onnx.export(wrapper, inputs, str(args.output), opset_version=17,
+            torch.onnx.export(wrapper, inputs, str(args.output), opset_version=args.opset,
                               input_names=['left_rgb', 'right_nir'], output_names=['disparity'],
                               do_constant_folding=True, dynamo=False)
-    onnx.checker.check_model(str(args.output))
+    graph_info = check_export_graph(args.output, args.opset)
     metadata.update({
         'checkpoint': str(args.checkpoint), 'base_model': str(args.base_model),
-        'image_size': [args.height, args.width], 'batch_size': 1, 'opset': 17,
+        'image_size': [args.height, args.width], 'batch_size': 1, 'opset': args.opset,
+        'onnx_graph': graph_info,
         'inputs': ['left_rgb', 'right_nir'], 'input_layout': 'NCHW',
         'input_dtype': 'float32', 'input_range': [0, 255],
         'normalization': 'inside graph; do not normalize externally',
