@@ -238,6 +238,50 @@ python scripts/train.py --config configs/train.local.yaml --profile dolp-input-p
 
 训练出的 `best_model.pt` 可用于本仓库的 RGB/NIR 微调评估脚本。不同架构需要配套的 DoLP/AoLP 输入；零 DoLP 控制模型应在评估时也保持零 DoLP 设置。单目点云等常规 FFS 推理参数和 TensorRT 导出方式见上游 FFS README 及 `scripts/run_demo.py`、`scripts/make_onnx.py`。
 
+### 验证集精度与 GPU 推理速度
+
+整合训练入口没有修改验证入口，仍使用 `scripts/infer_rgb_nir_multi_model_val.py`。`--net` 后依次是显示名称和微调 checkpoint；名称 `"RGB/NIR"` 要加引号，不要把 Markdown 的 `**` 复制到终端。可以重复 `--net NAME PATH` 对比多个模型；各模型使用独立计时器和预热。
+
+在仓库根目录执行下面示例（物理 GPU 1，22 次 refinement）：
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python scripts/infer_rgb_nir_multi_model_val.py \
+  --net "RGB/NIR" "./finetune_rgb_nir_separate_encoders_crop384x512_20/best_model.pt" \
+  --val-manifest "./finetune_dolp_pim_pseudo_full/val.txt" \
+  --base-model "./weights/23-36-37/model_best_bp2_serialize.pth" \
+  --calibration-file "./demo_data/rgb_nir_stereo_calibration.json" \
+  --output-dir "./20epoch_iter22" \
+  --valid-iters 22 \
+  --benchmark-warmup 10 \
+  --benchmark-repeats 1 \
+  --gpu 0
+```
+
+路径按服务器实际位置填写。`CUDA_VISIBLE_DEVICES=1` 让进程只看见物理 GPU 1，因此进程内部选择 `--gpu 0`。如果要测物理 GPU 0，改环境变量为 `CUDA_VISIBLE_DEVICES=0`。
+
+这里使用整帧验证，不沿用训练随机 crop；速度报告中的 `input_shapes` 记录真正送入网络的张量尺寸（含对齐到 32 倍数的 padding）。上例 checkpoint 不使用偏振；即使 `val.txt` 包含 DoLP 路径，也不会给纯强度模型增加偏振输入。请确认该清单是你想评估的固定验证集；严格检查本模型自身验证集时可省略 `--val-manifest`，脚本自动读取 checkpoint 同目录 `val.txt`。不要误用包含本模型训练样本的其他实验验证清单。
+
+未指定 `--valid-iters` 时使用 checkpoint 记录值（旧 checkpoint 无记录时为 22）；比较 **8 次和 22 次**时，用同一 checkpoint、同一验证清单和不同输出目录，分别设置 `--valid-iters 8` / `22`，同时比较深度误差与速度。8 次推理不需要重训权重。
+
+新增参数：
+
+| 参数 | 默认值 | 用途 |
+|---|---:|---|
+| `--benchmark-warmup` | 10 | 每个模型、每种输入形状的首次计时前，执行不计时预热；包括首用编译 |
+| `--benchmark-repeats` | 1 | 每幅验证图的计时前向次数，指标使用最后一次预测；设为 3 可增加测速样本 |
+| `--no-previews` | 关闭 | 不生成对比预览图；仍保存预测、指标和测速结果 |
+| `--limit` | 全部 | 仅验证前 N 个样本；快速测速可先设 20，正式精度评估应跑完整验证集 |
+
+每个模型完成后，终端会打印实测的 `GPU forward: mean=... ms, p50=... ms, p90=... ms, FPS=...`，并输出：
+
+- `inference_speed.json`：每个模型的 GPU 名称、PyTorch/CUDA 版本、迭代次数、输入形状、平均/P50/P90/P95 延迟、FPS 和同步主机前向时间。
+- `metrics.json`：原有精度指标，加上每模型 `inference_speed` 和每幅图像的计时记录。
+- `predictions/`、`preview/`：原有预测和可视化文件；`--no-previews` 只跳过后者。
+
+FPS 为 `1000 / 平均 GPU 前向毫秒数`，batch=1。CUDA Events 围住模型前向（含模型内归一化、特征提取、代价体与 refinement，以及可能的任务提交空隙），在 GPU 输入准备完成后开始、预测拷回 CPU 前结束。**不包含读图、矫正、CPU→GPU、padding、GPU→CPU、精度计算和写盘，所以不是相机端到端 FPS。**本脚本按原有方式使用 PyTorch FP16 autocast，速度不等同于 TensorRT engine；比较时请保持硬件、迭代次数和尺寸一致。独占或尽量减少其他进程对 GPU 的争用。
+
+`--reuse-predictions` 只重算磁盘预测的指标，不运行模型，速度报告明确写 `not_measured`，不会将读缓存速度报告为 GPU FPS。正式测速不要加这个参数。
+
 ## 引用与许可
 
 本仓库的基础模型和项目许可请参见 [`LICENSE.txt`](LICENSE.txt) 与 [`model_card.md`](model_card.md)。使用 FFS 方法时请引用上游论文和项目页面中的 bibliographic information。

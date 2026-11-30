@@ -190,6 +190,7 @@ def infer_pair(
     model, left_raw, right_raw, calibration, device, valid_iters,
     left_dolp_raw=None, right_dolp_raw=None,
     left_aolp_raw=None, right_aolp_raw=None,
+    *, forward_runner=None,
 ):
     left, right, rectification_valid = rectify_pair(left_raw, right_raw, calibration)
     height, width = left.shape[:2]
@@ -215,17 +216,13 @@ def infer_pair(
     else:
         image0, image1 = padder.pad(image0, image1)
     with torch.inference_mode(), torch.amp.autocast("cuda", enabled=True, dtype=AMP_DTYPE):
-        if is_pim:
-            prediction = model(
-                image0, image1, dolp0, dolp1,
-                iters=valid_iters, test_mode=True,
-                optimize_build_volume="pytorch1",
-            )
-        else:
-            prediction = model(
-                image0, image1, iters=valid_iters, test_mode=True,
-                optimize_build_volume="pytorch1",
-            )
+        inputs = (image0, image1, dolp0, dolp1) if is_pim else (image0, image1)
+
+        def forward():
+            return model(*inputs, iters=valid_iters, test_mode=True,
+                         optimize_build_volume="pytorch1")
+
+        prediction = forward() if forward_runner is None else forward_runner(forward, inputs)
     disparity = padder.unpad(prediction.float()).cpu().numpy().reshape(height, width)
     disparity = np.clip(disparity, 0.0, None).astype(np.float32)
     _, xx = np.indices(disparity.shape)

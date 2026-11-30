@@ -20,6 +20,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(ROOT))
 
+from inference_timing import CudaForwardTimer
+
 from core.pim_ffs import FastFoundationStereoPIM  # noqa: E402
 from core.dual_cost_ffs import FastFoundationStereoDualCost  # noqa: E402
 from core.input_fusion_ffs import FastFoundationStereoInputFusion, FastFoundationStereoInputPIM  # noqa: E402
@@ -51,7 +53,7 @@ from finetune_rgb_nir_pseudo_disp import (  # noqa: E402
 )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--net", nargs=2, action="append", required=True,
@@ -91,7 +93,17 @@ def parse_args() -> argparse.Namespace:
         "--reuse-predictions", action="store_true",
         help="Evaluate existing disparity_npy files without loading models or using CUDA",
     )
-    args = parser.parse_args()
+    parser.add_argument("--benchmark-warmup", type=int, default=10,
+                        help="Untimed forwards for each model/input shape before timing (default: 10)")
+    parser.add_argument("--benchmark-repeats", type=int, default=1,
+                        help="Timed forwards per validation image (default: 1); metrics use the final prediction")
+    parser.add_argument("--no-previews", action="store_true",
+                        help="Skip comparison preview PNGs; predictions, metrics and timings are still saved")
+    args = parser.parse_args(argv)
+    if args.benchmark_warmup < 0 or args.benchmark_repeats < 1:
+        parser.error("Require benchmark-warmup >= 0 and benchmark-repeats >= 1")
+    if args.valid_iters is not None and args.valid_iters < 1:
+        parser.error("--valid-iters must be >= 1")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1")
     if not 0.0 < args.eval_min_depth < args.eval_max_depth:
@@ -424,6 +436,12 @@ def main() -> None:
             net["model_type"],
         )
         model = None if args.reuse_predictions else load_model(net, net["path"], args.base_model, device)
+        timer = None if args.reuse_predictions else CudaForwardTimer(
+            device, warmup=args.benchmark_warmup, repeats=args.benchmark_repeats,
+        )
+        if timer is not None:
+            logging.info("%s: GPU timing enabled, iters=%d, warmup=%d per shape, repeats=%d",
+                         net["name"], net["valid_iters"], args.benchmark_warmup, args.benchmark_repeats)
         totals = {
             "valid_pixels": 0, "abs_error_sum": 0.0, "d1_count": 0,
             "bad1_count": 0, "bad3_count": 0,
@@ -459,6 +477,7 @@ def main() -> None:
                     model, left_raw, right_raw, calibration, device, net["valid_iters"],
                     left_dolp, right_dolp,
                     left_aolp, right_aolp,
+                    forward_runner=timer,
                 )
             target, target_valid = read_target(comparison_sample, comparison_max_disp)
             if prediction.shape != target.shape:
@@ -488,6 +507,12 @@ def main() -> None:
                 record.update({"val_sparse_gt_pixels": 0, "val_depth_mae_m": None,
                                "val_depth_rmse_m": None, "val_delta1": None,
                                "val_delta2": None, "val_delta3": None})
+            if timer is not None:
+                timing = timer.records[-1]
+                record["gpu_forward_ms"] = float(np.mean(timing["gpu_forward_ms"]))
+                record["host_forward_ms"] = float(np.mean(timing["host_forward_ms"]))
+                record["gpu_forward_measurements_ms"] = timing["gpu_forward_ms"]
+                record["input_shapes"] = timing["input_shapes"]
             frames.append({"key": key, **record})
 
             if not args.reuse_predictions:
@@ -508,6 +533,16 @@ def main() -> None:
             if sample_index == 1 or sample_index == len(samples) or sample_index % 20 == 0:
                 logging.info("%s: %d/%d", net["name"], sample_index, len(samples))
 
+        speed = timer.summary() if timer is not None else {
+            "status": "not_measured", "reason": "--reuse-predictions does not run the model",
+        }
+        if timer is not None:
+            speed["valid_iters"] = net["valid_iters"]
+            speed["max_disp"] = net["max_disp"]
+            speed["model_mixed_precision"] = bool(model.args.mixed_precision)
+            logging.info("%s GPU forward: mean=%.3f ms, p50=%.3f ms, p90=%.3f ms, FPS=%.2f (%d forwards)",
+                         net["name"], speed["gpu_mean_ms"], speed["gpu_median_ms"], speed["gpu_p90_ms"],
+                         speed["gpu_forward_fps"], speed["timed_forwards"])
         count = totals["valid_pixels"]
         summaries[net["name"]] = {
             "checkpoint": str(net["path"]),
@@ -520,6 +555,7 @@ def main() -> None:
             "bad1": totals["bad1_count"] / count if count else None,
             "bad3": totals["bad3_count"] / count if count else None,
             "frames": frames,
+            "inference_speed": speed,
             **summarize_depth(depth_totals),
         }
         logging.info(
@@ -535,9 +571,9 @@ def main() -> None:
         if not args.reuse_predictions:
             torch.cuda.empty_cache()
 
-    if not args.reuse_predictions:
+    if not args.reuse_predictions and not args.no_previews:
         logging.info("Generating %d comparison previews", len(samples))
-    for sample_index, sample in enumerate([] if args.reuse_predictions else samples, 1):
+    for sample_index, sample in enumerate([] if args.reuse_predictions or args.no_previews else samples, 1):
         key = str(sample["key"])
         left_raw = imageio.imread(sample["rgb"])
         right_raw = imageio.imread(sample["nir"])
@@ -606,6 +642,11 @@ def main() -> None:
     (args.output_dir / "metrics.json").write_text(
         json.dumps(output_summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+    (args.output_dir / "inference_speed.json").write_text(
+        json.dumps({name: summary["inference_speed"] for name, summary in summaries.items()},
+                   indent=2, ensure_ascii=False), encoding="utf-8",
+    )
+    logging.info("Speed report: %s", args.output_dir / "inference_speed.json")
     logging.info("Complete: %s", args.output_dir)
 
 
