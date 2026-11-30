@@ -241,3 +241,8 @@ python scripts/train.py --config configs/train.local.yaml --profile dolp-input-p
 ## 引用与许可
 
 本仓库的基础模型和项目许可请参见 [`LICENSE.txt`](LICENSE.txt) 与 [`model_card.md`](model_card.md)。使用 FFS 方法时请引用上游论文和项目页面中的 bibliographic information。
+
+
+## 10. ONNX 与 Orin TensorRT 部署
+
+微调 checkpoint 的双 RGB/NIR 光强图导出入口为 `scripts/make_rgb_nir_onnx.py`；支持纯强度和训练时 DoLP 置零的 input-PIM 模型。完整导出、输入约定、数值校验与 Orin 构建步骤见 [跨光谱 ONNX/Orin 部署指南](DEPLOY_RGB_NIR_ORIN.md)。
