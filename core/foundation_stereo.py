@@ -301,8 +301,9 @@ class TrtFeatureRunner(nn.Module):
 
 
 class TrtPostRunner(nn.Module):
-  def __init__(self, model):
+  def __init__(self, model, low_memory=True):
     super().__init__()
+    self.low_memory = low_memory
     self.args = model.args
     self.dtype = model.dtype
     self.register_buffer("dx", model.dx)
@@ -360,7 +361,7 @@ class TrtPostRunner(nn.Module):
     # GRUs iterations to update disparity (1/4 resolution)
     for itr in range(self.args.valid_iters):
       disp = disp.detach()
-      geo_feat = geo_fn(disp, coords, dx=self.dx, low_memory=True)
+      geo_feat = geo_fn(disp, coords, dx=self.dx, low_memory=self.low_memory)
       net_list, mask_feat_4, delta_disp = self.update_block(net_list, inp_list, geo_feat.to(self.dtype), disp, att)
 
       disp = disp + delta_disp.to(self.dtype)

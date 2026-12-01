@@ -295,3 +295,5 @@ FPS 为 `1000 / 平均 GPU 前向毫秒数`，batch=1。CUDA Events 围住模型
 官方原始权重（共享编码器）的板端速度对照见 [官方权重 Orin 测速步骤](BENCHMARK_OFFICIAL_ORIN.md)，使用 `make_single_onnx.py --opset 16 --verify-ort`，与微调 engine 保持相同分辨率和迭代次数进行测试。
 
 若 profile 显示普通 ONNX 的 GWC 代价体是主要瓶颈，可尝试 `scripts/make_plugin_onnx.py` 导出含 `com.nvidia::FFSGWCVolume` 自定义节点的模型；该实验路线的 CUDA 插件、TensorRT 8.5.2 Orin 构建与推理说明见独立板端仓库 [`ffs_cpp`](https://jihulab.com/blank6584848/ffs_cpp) 的 README。插件 ONNX 默认 opset 16，且输出配套的 C++ 推理元数据。必须在目标 Orin / JetPack 环境编译插件并构建 engine；这条路线尚未在本仓库环境验证 TensorRT 8.5.2 的 engine 解析与速度。
+
+GWC 插件之后的迭代采样可通过 `--sampling grid --verify-sampling` 与原 `gather` 路径做对照，完整步骤见 [GridSample 对照实验](BENCHMARK_GWC_GRID_ORIN.md)。
