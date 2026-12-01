@@ -82,14 +82,15 @@ def load_finetuned(checkpoint_path, base_path, device, valid_iters=None, max_dis
 
 
 class TwoImageFFS(nn.Module):
-    def __init__(self, model, *, zero_dolp=False):
+    def __init__(self, model, *, zero_dolp=False, low_memory=True):
         super().__init__()
         self.model = model
         self.zero_dolp = zero_dolp
+        self.low_memory = low_memory
 
     def forward(self, left_rgb, right_nir):
         options = dict(iters=self.model.args.valid_iters, test_mode=True,
-                       optimize_build_volume='pytorch1', low_memory=True)
+                       optimize_build_volume='pytorch1', low_memory=self.low_memory)
         if self.zero_dolp:
             # Preserve every learned fusion parameter; only the auxiliary input is constant.
             return self.model(left_rgb, right_nir, torch.zeros_like(left_rgb),
@@ -98,11 +99,22 @@ class TwoImageFFS(nn.Module):
 
 
 @contextmanager
-def export_cost_volumes():
+def export_cost_volumes(gwc_plugin=False):
     import core.foundation_stereo as fs
     from make_single_onnx import _build_gwc_volume_onnx, _build_concat_volume_onnx
     original = (fs.build_gwc_volume_optimized_pytorch1, fs.build_concat_volume_optimized_pytorch1)
-    fs.build_gwc_volume_optimized_pytorch1 = _build_gwc_volume_onnx
+    if gwc_plugin:
+        from make_plugin_onnx import FFSGWCVolumeOp
+
+        def build_plugin_gwc(left, right, maxdisp, num_groups, normalize=True):
+            # Eager parity uses real GWC, never the custom op's shape placeholder.
+            if not torch.onnx.is_in_onnx_export():
+                return _build_gwc_volume_onnx(left, right, maxdisp, num_groups, normalize)
+            return FFSGWCVolumeOp.apply(left, right, maxdisp, num_groups, int(bool(normalize)))
+
+        fs.build_gwc_volume_optimized_pytorch1 = build_plugin_gwc
+    else:
+        fs.build_gwc_volume_optimized_pytorch1 = _build_gwc_volume_onnx
     fs.build_concat_volume_optimized_pytorch1 = _build_concat_volume_onnx
     try:
         yield
@@ -164,6 +176,10 @@ def main(argv=None):
                         help='Default 16 for TensorRT 8.5; 17 needs a compatible newer parser')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--verify-ort', action='store_true', help='Compare exported graph with FP32 PyTorch')
+    parser.add_argument('--gwc-plugin', action='store_true',
+                        help='Export FFSGWCVolume custom node; requires Orin libffs_gwc_plugin.so')
+    parser.add_argument('--sampling', choices=('gather', 'grid'), default='gather',
+                        help='Refinement sampling: original gather or ONNX GridSample')
     parser.add_argument('--atol', type=float, default=1e-3)
     parser.add_argument('--rtol', type=float, default=1e-3)
     args = parser.parse_args(argv)
@@ -175,6 +191,8 @@ def main(argv=None):
         parser.error('--output must end in .onnx')
     if args.output.exists():
         parser.error(f'Output already exists: {args.output}; choose a new path')
+    if args.gwc_plugin and args.verify_ort:
+        parser.error('--verify-ort cannot execute the TensorRT GWC custom node; omit it for plugin export')
     import onnx
     device = torch.device(args.device)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -186,15 +204,20 @@ def main(argv=None):
     print(f'Loaded {metadata["architecture"]}; separate_encoders={metadata["separate_encoders"]}; '
           f'iters={metadata["valid_iters"]}; max_disp={metadata["max_disp"]}', flush=True)
     wrapper = TwoImageFFS(model, zero_dolp=metadata['architecture'] == 'input-pim-zero-dolp').eval()
+    # The base forward ORs its low_memory argument with args.low_memory.
+    # Disable the hidden override so the wrapper selects either path explicitly.
+    model.args.low_memory = False
     generator = torch.Generator(device=device).manual_seed(17)
-    inputs = tuple(torch.rand(1, 3, args.height, args.width, generator=generator,
-                              device=device) * 255 for _ in range(2))
+    left = torch.rand(1, 3, args.height, args.width, generator=generator, device=device) * 255
+    nir = torch.rand(1, 1, args.height, args.width, generator=generator, device=device) * 255
+    inputs = (left, nir.repeat(1, 3, 1, 1))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with torch.inference_mode():
         reference = wrapper(*inputs)
         if not torch.isfinite(reference).all():
             raise RuntimeError('Nonfinite FP32 reference prediction')
-        with export_cost_volumes():
+        wrapper.low_memory = args.sampling == 'gather'
+        with export_cost_volumes(gwc_plugin=args.gwc_plugin):
             patched = wrapper(*inputs)
             torch.testing.assert_close(patched, reference, atol=args.atol, rtol=args.rtol)
             print(f'Exporting {args.height}x{args.width} -> {args.output}', flush=True)
@@ -202,10 +225,21 @@ def main(argv=None):
                               input_names=['left_rgb', 'right_nir'], output_names=['disparity'],
                               do_constant_folding=True, dynamo=False)
     graph_info = check_export_graph(args.output, args.opset)
+    exported = onnx.load(str(args.output), load_external_data=False)
+    gwc_nodes = [node for node in exported.graph.node if node.op_type == 'FFSGWCVolume']
+    if len(gwc_nodes) != int(args.gwc_plugin):
+        raise RuntimeError(f'Expected {int(args.gwc_plugin)} GWC plugin nodes, found {len(gwc_nodes)}')
+    base = model.base_model if metadata['architecture'] == 'input-pim-zero-dolp' else model
+    grid_nodes = sum(node.op_type == 'GridSample' for node in exported.graph.node)
+    expected_grid = 2 * int(base.args.corr_levels) * metadata['valid_iters'] if args.sampling == 'grid' else 0
+    if grid_nodes != expected_grid:
+        raise RuntimeError(f'Expected {expected_grid} GridSample nodes, found {grid_nodes}')
+    graph_info.update({'gwc_plugin_nodes': len(gwc_nodes), 'grid_sample_nodes': grid_nodes})
     metadata.update({
         'checkpoint': str(args.checkpoint), 'base_model': str(args.base_model),
         'image_size': [args.height, args.width], 'batch_size': 1, 'opset': args.opset,
         'onnx_graph': graph_info,
+        'sampling': args.sampling, 'gwc_plugin': 'FFSGWCVolume v1, namespace empty' if args.gwc_plugin else None,
         'inputs': ['left_rgb', 'right_nir'], 'input_layout': 'NCHW',
         'input_dtype': 'float32', 'input_range': [0, 255],
         'normalization': 'inside graph; do not normalize externally',
@@ -214,6 +248,8 @@ def main(argv=None):
         'output': 'disparity in pixels on input grid; depth = rectified_fx * baseline_m / disparity',
         'cost_volume_pytorch_parity': {
             'max_abs_error_px': float((patched-reference).abs().max().item()),
+            'mean_abs_error_px': float((patched-reference).abs().mean().item()),
+            'comparison': 'native Gather vs chosen sampling + ONNX-compatible real GWC in PyTorch FP32; CUDA plugin not executed',
             'atol': args.atol, 'rtol': args.rtol,
         }, 'onnx_checker': 'passed',
         'ort_parity': validate_ort(args.output, inputs, reference, args.atol, args.rtol)

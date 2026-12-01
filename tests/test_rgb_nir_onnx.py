@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 
 from make_rgb_nir_onnx import (
     DEFAULT_OPSET, check_export_graph, checkpoint_kind, load_finetuned, TwoImageFFS, validate_ort,
+    export_cost_volumes,
 )
 from test_dolp_input_fusion import TinyStereo
 from core.input_fusion_ffs import FastFoundationStereoInputPIM
@@ -20,6 +21,34 @@ from core.rgb_nir_separate_features import SeparateRGBNIRFeatures
 
 
 class RGBNIRExportTests(unittest.TestCase):
+    def test_plugin_context_uses_real_gwc_for_parity_and_custom_node_for_export(self):
+        import onnx
+        import core.foundation_stereo as fs
+        from make_single_onnx import _build_gwc_volume_onnx
+
+        class CostVolume(nn.Module):
+            def forward(self, left, right):
+                return fs.build_gwc_volume_optimized_pytorch1(left, right, 6, 2, normalize=True)
+
+        original = fs.build_gwc_volume_optimized_pytorch1
+        left, right = torch.randn(1, 8, 3, 5), torch.randn(1, 8, 3, 5)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'gwc.onnx'
+            with export_cost_volumes(gwc_plugin=True):
+                eager = CostVolume()(left, right)
+                torch.testing.assert_close(eager, _build_gwc_volume_onnx(left, right, 6, 2))
+                self.assertGreater(eager.abs().sum().item(), 0)  # Not the zero tracing placeholder.
+                torch.onnx.export(CostVolume(), (left, right), str(path), opset_version=16,
+                                  input_names=['left', 'right'], output_names=['volume'], dynamo=False)
+            self.assertIs(fs.build_gwc_volume_optimized_pytorch1, original)
+            graph = onnx.load(path)
+            onnx.checker.check_model(graph)
+            nodes = [n for n in graph.graph.node if n.op_type == 'FFSGWCVolume']
+            self.assertEqual(len(nodes), 1)
+            self.assertEqual(nodes[0].domain, 'com.nvidia')
+            self.assertEqual({a.name: onnx.helper.get_attribute_value(a) for a in nodes[0].attribute},
+                             {'max_disp': 6, 'cv_group': 2, 'normalize': 1})
+
     def test_reject_measured_polarization_and_accept_zero_marker(self):
         self.assertEqual(checkpoint_kind({'feature.rgb_feature.weight': torch.ones(1)}), 'intensity-only')
         for state in ({'base_model.feature.fusion_left.weight': 1},

@@ -298,4 +298,6 @@ FPS 为 `1000 / 平均 GPU 前向毫秒数`，batch=1。CUDA Events 围住模型
 
 GWC 插件之后的迭代采样可通过 `--sampling grid --verify-sampling` 与原 `gather` 路径做对照，完整步骤见 [GridSample 对照实验](BENCHMARK_GWC_GRID_ORIN.md)。
 
+微调 checkpoint 的优化导出使用 `make_rgb_nir_onnx.py --gwc-plugin --sampling grid`，保留微调参数、独立编码器及训练时零DoLP的融合模块；完整命令、NIR复制三通道约定和验证边界见 [微调权重优化导出](EXPORT_FINETUNED_GWC_GRID.md)。
+
 将同一份验证集的原始 RGB/NIR、伪视差、掩码、稀疏 LiDAR 深度和标定复制到 Orin，可运行 `scripts/pack_orin_validation.py`。它生成可迁移目录、相对路径清单、SHA256 校验和及逐帧 C++ 推理配置；用法见 [Orin 验证集数据打包](PACK_ORIN_VALIDATION.md)。
