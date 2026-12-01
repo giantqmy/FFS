@@ -297,3 +297,5 @@ FPS 为 `1000 / 平均 GPU 前向毫秒数`，batch=1。CUDA Events 围住模型
 若 profile 显示普通 ONNX 的 GWC 代价体是主要瓶颈，可尝试 `scripts/make_plugin_onnx.py` 导出含 `com.nvidia::FFSGWCVolume` 自定义节点的模型；该实验路线的 CUDA 插件、TensorRT 8.5.2 Orin 构建与推理说明见独立板端仓库 [`ffs_cpp`](https://jihulab.com/blank6584848/ffs_cpp) 的 README。插件 ONNX 默认 opset 16，且输出配套的 C++ 推理元数据。必须在目标 Orin / JetPack 环境编译插件并构建 engine；这条路线尚未在本仓库环境验证 TensorRT 8.5.2 的 engine 解析与速度。
 
 GWC 插件之后的迭代采样可通过 `--sampling grid --verify-sampling` 与原 `gather` 路径做对照，完整步骤见 [GridSample 对照实验](BENCHMARK_GWC_GRID_ORIN.md)。
+
+将同一份验证集的原始 RGB/NIR、伪视差、掩码、稀疏 LiDAR 深度和标定复制到 Orin，可运行 `scripts/pack_orin_validation.py`。它生成可迁移目录、相对路径清单、SHA256 校验和及逐帧 C++ 推理配置；用法见 [Orin 验证集数据打包](PACK_ORIN_VALIDATION.md)。
