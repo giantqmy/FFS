@@ -112,7 +112,8 @@ python3 run_ffs_cpp.py --binary /home/lab622/ssd/qmy/ffs_cpp/build/ffs_infer --e
 现有 ffs_cpp 右图按 NIR 灰度读取；本数据包适用于 RGB/NIR 双强度推理。
 本批处理复用现有单帧 CLI，每帧重新加载 engine，适合精度与可视化对照，不应作为视频连续推理吞吐测试。
 
-本脚本负责数据迁移和调用现有 CLI，不生成整个数据集的精度汇总。评估掉点时需保持相同 checkpoint、迭代数、尺寸、alpha、视差上限、深度范围及像素掩码；更换官方权重与微调权重造成的精度差异不应归为部署误差。
+本批处理调用单帧 CLI，不汇总指标。更新 ffs_cpp 后可用 build/ffs_eval --val-manifest 本目录/val.txt --engine ... --metadata ... --output-dir ... 直接进行原生C++批量评估与可视化；无需先跑本批处理，详细说明见 ffs_cpp/EVALUATION_中文.md。
+评估掉点时需保持相同 checkpoint、迭代数、尺寸、alpha、视差上限、深度范围及像素掩码；更换官方权重与微调权重造成的精度差异不应归为部署误差。
 '''
 
 

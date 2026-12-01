@@ -76,6 +76,8 @@ sha256sum -c files.sha256
 python3 run_ffs_cpp.py --binary /home/lab622/ssd/qmy/ffs_cpp/build/ffs_infer --engine /home/lab622/ssd/qmy/ffs_cpp/fast_foundationstereo_gwc_fp16.engine --metadata /home/lab622/ssd/qmy/official_gwc_plugin_640x512/onnx.yaml
 ```
 
-结果放在 `orin_val_bundle/predictions/<key>/`，包含 `disparity_pixels.npy`、`depth_meter.npy`、`disparity_vis.png`、`depth_vis.png`、矫正图和 `run.yaml`。同一批处理每帧启动一次 CLI，适合精度和可视化核对，不能作为连续视频 FPS 测试。当前工具不自动汇总数据集的 EPE/D1 或 LiDAR MAE/RMSE。
+结果放在 `orin_val_bundle/predictions/<key>/`，包含 `disparity_pixels.npy`、`depth_meter.npy`、`disparity_vis.png`、`depth_vis.png`、矫正图和 `run.yaml`。同一批处理每帧启动一次 CLI，适合精度和可视化核对，不能作为连续视频 FPS 测试。
+
+如需整个数据集的 EPE/D1、LiDAR MAE/RMSE/δ 指标和误差可视化，更新板端仓库后直接用新增的 `build/ffs_eval --val-manifest ./orin_val_bundle/val.txt --engine ... --metadata ... --output-dir ...`，无需先运行 `run_ffs_cpp.py`。它复用一次 engine 加载，并按服务器相同规则累计指标，详见 [板端评估指南](https://jihulab.com/blank6584848/ffs_cpp/-/blob/main/EVALUATION_%E4%B8%AD%E6%96%87.md)。
 
 要判断部署掉点，PyTorch 与 engine 必须使用同一权重架构、迭代次数、max_disp、尺寸、alpha 和指标口径。官方权重与微调权重的结果不能作为单纯 FP16 部署损失对照。此前 engine 有 FP16 溢出警告，检查实际视差有限性和误差也很必要。
