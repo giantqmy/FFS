@@ -15,7 +15,9 @@ from pathlib import Path
 
 PLUGIN_NAME = "FFSGWCVolume"
 PLUGIN_VERSION = "1"
-PLUGIN_NAMESPACE = "com.nvidia"
+# TensorRT 8.5's ONNX fallback importer requests custom nodes in the empty
+# plugin namespace; this is independent of the ONNX node's custom domain.
+PLUGIN_NAMESPACE = ""
 _LOADED_PLUGIN_LIBS = []
 
 
