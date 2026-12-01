@@ -82,6 +82,7 @@ python scripts/train.py --config configs/train.local.yaml --profile dolp-input-p
 | `dolp-input-pim-local-depth` | PIM 加邻域 LiDAR 深度损失 | 零 DoLP；原伪视差损失之外增加局部 metric-depth L1 |
 | `dolp-input-pim-zero-local-depth` | 零 DoLP 局部深度实验 | `lidar_loss_type: local-depth`，默认权重 0.02、半径 5 |
 | `rgb-nir-lidar-disparity` | RGB/NIR 伪视差与 LiDAR 视差联合监督 | 不使用偏振输入；LiDAR 点替代伪标签监督 |
+| `rgb-nir-shared-lidar-iter8` | RGB/NIR 光强、共享编码器、LiDAR＋伪视差监督 | 无 DoLP 融合；训练和验证均迭代 8 次，训练 20 个 epoch |
 | `dolp-pim-only` | 只训练 DoLP-PIM 模块 | 冻结基础 FFS 参数 |
 
 `dolp-architecture` 支持：
@@ -129,6 +130,16 @@ pseudo_labels/
 DoLP 文件名需与 RGB/NIR 时间戳匹配。基础 PIM 数据集约定 RGB DoLP 后缀 `_dolp_rgb.png` 或 `_dolp_color_rgb.png`，NIR DoLP 后缀 `_dolp_nir.png`。通用架构训练会从数据目录中匹配对应 DoLP 图像。`polar` 和 `dual-cost` 还要求 `rgb_aolp_dir`、`nir_aolp_dir` 并采用对应 `_aolp_rgb.png`、`_aolp_nir.png` 后缀。
 
 ## 5. 常用配置示例
+
+### 共享编码器、8 次迭代训练
+
+在 `configs/train.yaml` 的 `defaults` 和 `pseudo_defaults` 中填好数据路径后运行：
+
+```bash
+python scripts/train.py --profile rgb-nir-shared-lidar-iter8
+```
+
+`valid_iters: 8` 控制每次前向传播的视差更新次数，训练和验证均生效；`epochs: 20` 控制训练轮数。该配置不读取 DoLP，也不创建融合模块。
 
 ### PIM 随机裁剪微调
 

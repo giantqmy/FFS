@@ -181,3 +181,15 @@ profiles:
     lidar_loss_weight: 1.0
     output: runs/rgb-nir-lidar-disparity
     epochs: 20
+
+  # 纯 RGB/NIR 光强，共享特征编码器；训练和验证均使用 8 次视差更新。
+  rgb-nir-shared-lidar-iter8:
+    <<: *pseudo_defaults
+    trainer: pseudo
+    separate_encoders: false
+    valid_iters: 8
+    random_crop: true
+    crop_size: [384, 512]
+    lidar_loss_weight: 1.0
+    output: runs/rgb-nir-shared-lidar-iter8
+    epochs: 20
