@@ -290,3 +290,6 @@ FPS 为 `1000 / 平均 GPU 前向毫秒数`，batch=1。CUDA Events 围住模型
 ## 10. ONNX 与 Orin TensorRT 部署
 
 微调 checkpoint 的双 RGB/NIR 光强图导出入口为 `scripts/make_rgb_nir_onnx.py`；支持纯强度和训练时 DoLP 置零的 input-PIM 模型。完整导出、输入约定、数值校验与 Orin 构建步骤见 [跨光谱 ONNX/Orin 部署指南](DEPLOY_RGB_NIR_ORIN.md)。
+
+
+官方原始权重（共享编码器）的板端速度对照见 [官方权重 Orin 测速步骤](BENCHMARK_OFFICIAL_ORIN.md)，使用 `make_single_onnx.py --opset 16 --verify-ort`，与微调 engine 保持相同分辨率和迭代次数进行测试。
