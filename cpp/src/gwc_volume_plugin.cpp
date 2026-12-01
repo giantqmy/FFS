@@ -38,6 +38,7 @@ namespace {
 
 constexpr char kPluginName[] = "FFSGWCVolume";
 constexpr char kPluginVersion[] = "1";
+constexpr char kPluginNamespace[] = "com.nvidia";
 
 struct GWCParams {
     int32_t max_disp = 0;   // Disparity levels at feature resolution, e.g. max_disp / 4.
@@ -218,6 +219,7 @@ private:
 class FFSGWCVolumePluginCreator final : public nvinfer1::IPluginCreator {
 public:
     FFSGWCVolumePluginCreator() {
+        namespace_ = kPluginNamespace;
         fields_.emplace_back("max_disp", nullptr, nvinfer1::PluginFieldType::kINT32, 1);
         fields_.emplace_back("cv_group", nullptr, nvinfer1::PluginFieldType::kINT32, 1);
         fields_.emplace_back("normalize", nullptr, nvinfer1::PluginFieldType::kINT32, 1);
@@ -288,18 +290,18 @@ bool registerFFSGWCPlugin() {
                 std::cerr << "[FFS plugin] " << tag << ": registry unavailable\n";
                 return false;
             }
-            if (registry->getPluginCreator(kPluginName, kPluginVersion, "")) {
+            if (registry->getPluginCreator(kPluginName, kPluginVersion, kPluginNamespace)) {
                 std::cerr << "[FFS plugin] " << tag
-                          << ": FFSGWCVolume v1 ns=\"\" found-already\n";
+                          << ": FFSGWCVolume v1 ns=\"" << kPluginNamespace << "\" found-already\n";
                 return true;
             }
-            if (registry->registerCreator(g_creator, "")) {
+            if (registry->registerCreator(g_creator, kPluginNamespace)) {
                 std::cerr << "[FFS plugin] " << tag
-                          << ": FFSGWCVolume v1 ns=\"\" newly-registered\n";
+                          << ": FFSGWCVolume v1 ns=\"" << kPluginNamespace << "\" newly-registered\n";
                 return true;
             }
             std::cerr << "[FFS plugin] " << tag
-                      << ": FFSGWCVolume v1 ns=\"\" register FAILED\n";
+                      << ": FFSGWCVolume v1 ns=\"" << kPluginNamespace << "\" register FAILED\n";
             return false;
         };
 

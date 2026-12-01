@@ -80,10 +80,15 @@ __global__ void buildGWCVolumeKernel(
         float r = toFloat<InputT>(feat_right[right_base + k * stride]);
         dot += l * r;  nl += l * l;  nr += r * r;
     }
-    if (normalize)
-        gwc_volume[out_idx] = fromFloat<OutputT>(dot / (sqrtf(nl) * sqrtf(nr) + 1e-5f));
-    else
+    if (normalize) {
+        // Match torch.nn.functional.normalize(..., dim=2, eps=1e-12), which
+        // clamps each feature norm separately before multiplying the vectors.
+        const float left_norm = fmaxf(sqrtf(nl), 1.0e-12f);
+        const float right_norm = fmaxf(sqrtf(nr), 1.0e-12f);
+        gwc_volume[out_idx] = fromFloat<OutputT>(dot / (left_norm * right_norm));
+    } else {
         gwc_volume[out_idx] = fromFloat<OutputT>(dot);
+    }
 }
 
 // =========================================================================

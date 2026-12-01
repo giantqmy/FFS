@@ -20,6 +20,8 @@ def build_parser():
     parser.add_argument('--width', type=int, default=960)
     parser.add_argument('--valid_iters', type=int, default=8)
     parser.add_argument('--max_disp', type=int, default=192)
+    parser.add_argument('--opset', type=int, choices=(16, 17), default=16,
+                        help='Use opset 16 for JetPack 5 / TensorRT 8.5 compatibility')
     parser.add_argument('--onnx_name', type=str, default='fast_foundationstereo_plugin.onnx')
     return parser
 
@@ -58,7 +60,7 @@ class FFSGWCVolumeOp(torch.autograd.Function):
         cv_group = as_int(cv_group)
         normalize = as_int(normalize)
         out = g.op(
-            'FFSGWCVolume',
+            'com.nvidia::FFSGWCVolume',
             features_left_04,
             features_right_04,
             max_disp_i=int(max_disp),
@@ -110,6 +112,7 @@ if __name__ == '__main__':
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     assert args.height % 32 == 0 and args.width % 32 == 0, 'height and width must be divisible by 32'
+    assert args.max_disp > 0 and args.max_disp % 4 == 0, 'max_disp must be a positive multiple of 4'
     os.makedirs(args.save_path, exist_ok=True)
     torch.autograd.set_grad_enabled(False)
 
@@ -139,15 +142,27 @@ if __name__ == '__main__':
         wrapper,
         (left, right),
         onnx_path,
-        opset_version=17,
-        input_names=['left', 'right'],
-        output_names=['disp'],
+        opset_version=args.opset,
+        input_names=['left_rgb', 'right_nir'],
+        output_names=['disparity'],
         do_constant_folding=True,
         dynamo=False,
     )
 
     cfg = OmegaConf.to_container(model.args)
     cfg['image_size'] = [args.height, args.width]
+    cfg['opset'] = args.opset
+    cfg['batch_size'] = 1
+    cfg['inputs'] = ['left_rgb', 'right_nir']
+    cfg['input_layout'] = 'NCHW'
+    cfg['input_dtype'] = 'float32'
+    cfg['input_range'] = [0, 255]
+    cfg['normalization'] = 'inside graph; do not normalize externally'
+    cfg['right_nir_channels'] = 'grayscale replicated to three channels'
+    cfg['rectification'] = 'external, using camera calibration before inference'
+    cfg['input_names'] = ['left_rgb', 'right_nir']
+    cfg['output_name'] = 'disparity'
+    cfg['gwc_plugin'] = 'FFSGWCVolume v1'
     cfg['cv_group'] = cv_group
     cfg['normalize'] = normalize
     with open(os.path.join(args.save_path, 'onnx.yaml'), 'w') as f:
@@ -155,6 +170,14 @@ if __name__ == '__main__':
 
     logging.info('ONNX model: %s', onnx_path)
     logging.info('Config    : %s', os.path.join(args.save_path, 'onnx.yaml'))
-    logging.info('Build with:')
-    logging.info('  cpp/build/ffs_build_single_engine %s %s',
-                 onnx_path, os.path.join(args.save_path, 'fast_foundationstereo.engine'))
+    import onnx
+    graph = onnx.load(onnx_path)
+    plugin_nodes = [node for node in graph.graph.node
+                    if node.op_type == 'FFSGWCVolume' and node.domain == 'com.nvidia']
+    if len(plugin_nodes) != 1:
+        raise RuntimeError(f'Expected exactly one FFSGWCVolume node, found {len(plugin_nodes)}')
+    if args.opset == 16 and any(node.op_type == 'LayerNormalization' for node in graph.graph.node):
+        raise RuntimeError('opset 16 export unexpectedly contains LayerNormalization')
+    onnx.checker.check_model(graph)
+    logging.info('Verified ONNX: opset=%d, FFSGWCVolume nodes=%d', args.opset, len(plugin_nodes))
+    logging.info('Copy the ONNX and YAML to the Orin, then follow the GWC plugin build steps in the ffs_cpp README.')

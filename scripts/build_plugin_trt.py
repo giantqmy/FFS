@@ -15,6 +15,7 @@ from pathlib import Path
 
 PLUGIN_NAME = "FFSGWCVolume"
 PLUGIN_VERSION = "1"
+PLUGIN_NAMESPACE = "com.nvidia"
 _LOADED_PLUGIN_LIBS = []
 
 
@@ -55,7 +56,7 @@ def load_plugin_library(path: str) -> None:
 
 def find_plugin_creator(trt) -> bool:
     registry = trt.get_plugin_registry()
-    creator = registry.get_plugin_creator(PLUGIN_NAME, PLUGIN_VERSION, "")
+    creator = registry.get_plugin_creator(PLUGIN_NAME, PLUGIN_VERSION, PLUGIN_NAMESPACE)
     return creator is not None
 
 
