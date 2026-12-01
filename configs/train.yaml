@@ -186,6 +186,10 @@ profiles:
   rgb-nir-shared-lidar-iter8:
     <<: *pseudo_defaults
     trainer: pseudo
+    rgb_dir: /media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0
+    nir_dir: /media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0
+    pseudo_root: /media/ddc/新加卷/hys/qmy/depth/bevneed/FFS_pseudo_gt
+    sparse_gt_dir: /media/ddc/新加卷/hys/qmy/depth/bevneed/raw_left_sparse_depth_u16
     separate_encoders: false
     valid_iters: 8
     random_crop: true

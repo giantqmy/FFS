@@ -133,7 +133,7 @@ DoLP 文件名需与 RGB/NIR 时间戳匹配。基础 PIM 数据集约定 RGB Do
 
 ### 共享编码器、8 次迭代训练
 
-在 `configs/train.yaml` 的 `defaults` 和 `pseudo_defaults` 中填好数据路径后运行：
+此 profile 已填写原训练服务器的 `bevneed/RGBS0`、`bevneed/NIRS0`、`bevneed/FFS_pseudo_gt` 和 `bevneed/raw_left_sparse_depth_u16` 路径，可直接运行；迁移数据后修改此 profile 中的四个路径：
 
 ```bash
 python scripts/train.py --profile rgb-nir-shared-lidar-iter8
