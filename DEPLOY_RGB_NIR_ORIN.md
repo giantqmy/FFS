@@ -25,11 +25,11 @@ pip install onnx onnxruntime
 
 ```bash
 python scripts/make_rgb_nir_onnx.py \
-  --checkpoint runs/dolp-zero-local-depth-lambda1/best_model.pt \
+  --checkpoint /media/ddc/新加卷/hys/qmy/depth/FFS-GitLab/finetune_rgb_nir_lidar_disp_crop384x512_20/best_model.pt \
   --base-model weights/23-36-37/model_best_bp2_serialize.pth \
   --output output/onnx/rgb_nir_640x512_iter22_opset16.onnx \
   --height 512 --width 640 \
-  --valid-iters 22 \
+  --valid-iters 8 \
   --opset 16 \
   --verify-ort
 ```

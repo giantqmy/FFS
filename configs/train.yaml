@@ -183,7 +183,7 @@ profiles:
     epochs: 20
 
   # 纯 RGB/NIR 光强，共享特征编码器；训练和验证均使用 8 次视差更新。
-  rgb-nir-shared-lidar-iter8:
+  rgb-nir-shared-lidar-iter8: &rgb_nir_shared_lidar_iter8
     <<: *pseudo_defaults
     trainer: pseudo
     rgb_dir: /media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0
@@ -197,3 +197,15 @@ profiles:
     lidar_loss_weight: 1.0
     output: runs/rgb-nir-shared-lidar-iter8
     epochs: 20
+
+  # 与共享编码器基线保持同一训练设置，仅在图像输入前增加 DoLP PIM 融合。
+  # 复用基线已保存的 train.txt/val.txt，从原始预训练模型重新开始训练。
+  dolp-input-pim-shared-lidar-iter8:
+    <<: *rgb_nir_shared_lidar_iter8
+    trainer: dolp-architecture
+    architecture: input-pim
+    rgb_dolp_dir: /media/ddc/新加卷/hys/qmy/depth/bevneed/RGBS0_dolp
+    nir_dolp_dir: /media/ddc/新加卷/hys/qmy/depth/bevneed/NIRS0_dolp
+    baseline_run: runs/rgb-nir-shared-lidar-iter8
+    lidar_loss_type: disparity
+    output: runs/dolp-input-pim-shared-lidar-iter8
